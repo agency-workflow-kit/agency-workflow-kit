@@ -26,6 +26,12 @@ The decomposition is a JSON array of work orders. Each work order has `work_id`,
 
 When planning signals are materially ambiguous, `--signals-json '<signals>'` returns a clarification/planning on-ramp. That output is a planning step and not a delegation-routing decision. Routing comes from `--decomposition`; the two flags can be combined.
 
+## Operator authorization of a GATED run
+
+A governed run that ends `"GATED"` with a `prepared_gate_action` stops at that action: the `agency-director` reports it and returns. When the Operator authorizes that exact action, this session applies it by running the installed Front Door CLI found by the lookup above with `--authorize <task_id>`. It reloads the payload the gated run saved, binds the authorization to the prepared action and re-executes the release. The Director is not resumed for it.
+
+`--authorize` applies only to a `"GATED"` result that carries a `prepared_gate_action`. A `"GATED"` result without one comes from the authorization check (`authorization_decision`: the action itself needs the Operator, or its evidence is not valid); nothing is saved for it, so report it instead of running `--authorize`. Otherwise `no saved gated payload` means: the task's latest `--execute-json` run did not stop at a prepared gate action, its payload was not saved (that run printed a warning saying why), an `--authorize` for it already ran, is running or was interrupted, or the command ran with a different repository or state directory (`XDG_STATE_HOME`, `HOME`) than the gated run. `"BLOCKED"` with `gate_not_ready` means a work order's worktree or phases are no longer usable: fix what `blocker.reason` names and re-run before asking the Operator again. `"DONE"` records the release only and merges nothing: the Operator merges.
+
 ## Pushing and pull requests (CI budget)
 
 CI minutes are spent only after local evidence is green. Every push and pull request in this project goes through the installed helper `python3 -B "$d/.claude/runtime/studio_ci_budget.py" --project <checkout>`, where `$d` is the activated project the lookup above finds:

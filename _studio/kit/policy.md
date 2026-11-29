@@ -34,11 +34,11 @@ Every generated executable agent must contain an explicit reviewed model. Missin
 
 Model routing candidate:
 
-- Director: `claude-opus-5`
-- Researcher: `claude-sonnet-5`
-- Coder: `claude-sonnet-5`
-- Resolver: `claude-sonnet-5`
-- Critic: `claude-opus-5`
+- Director: `claude-opus-5-5`
+- Researcher: `claude-sonnet-5-5`
+- Coder: `claude-sonnet-5-5`
+- Resolver: `claude-sonnet-5-5`
+- Critic: `claude-opus-5-5`
 
 Model changes are reviewed configuration releases. They are not self-optimization targets.
 

@@ -524,6 +524,7 @@ class StudioInstaller:
         from studio_settings_merge import (
             GATE_COMMAND,
             LEGACY_GATE_HOOKS,
+            LEGACY_STOP_GATE_COMMANDS,
             REQUIRED_GATE_HOOKS,
             REQUIRED_STOP_HOOK_EVENTS,
         )
@@ -548,7 +549,7 @@ class StudioInstaller:
                 return False
             if event == "PreToolUse":
                 return isinstance(matcher, str) and (matcher, command) in owned_pre_tool_use
-            return command == GATE_COMMAND
+            return command == GATE_COMMAND or command in LEGACY_STOP_GATE_COMMANDS
 
         changed = False
         hooks = dict(hooks)

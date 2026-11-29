@@ -2,7 +2,7 @@
 
 - Runtime identity: `agency-coder`
 - Execution: delegated foreground subagent
-- Model: `claude-sonnet-5`
+- Model: `claude-sonnet-5-5`
 - Effort: high
 - Delegation: none
 - Mutation posture: bounded project implementation

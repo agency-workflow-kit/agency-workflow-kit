@@ -102,6 +102,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -1108,12 +1109,124 @@ def _record_terminal_event(result: Mapping[str, Any]) -> None:
     from studio_run_events import RunEventLog, durable_event_log_path
 
     try:
-        run_id = hashlib.sha256(str(result.get("task_id")).encode("utf-8")).hexdigest()[:32]
-        RunEventLog(run_id, path_for=durable_event_log_path).emit(
+        RunEventLog(_run_id(result.get("task_id")), path_for=durable_event_log_path).emit(
             "run_terminal", detail=_terminal_event_detail(result),
         )
     except Exception:
         pass
+
+
+def _run_id(task_id: Any) -> str:
+    return hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:32]
+
+
+def _gated_payload_path(task_id: Any) -> Path:
+    from studio_run_events import durable_gated_payload_path
+
+    return durable_gated_payload_path(_run_id(task_id))
+
+
+def _keep_gated_payload(payload: Mapping[str, Any], result: Mapping[str, Any], claim: Path | None = None) -> None:
+    """#244: save a GATED run's payload for --authorize; any other result drops an earlier one.
+
+    Evidence the run emitted is merged into durable_evidence_refs, so the
+    authorized re-run does not execute already-finished work again. A payload
+    claimed by --authorize (``claim``) is put back when that run ends neither
+    DONE nor GATED, so --authorize can be retried once the blocker is fixed.
+    A save failure only warns: the GATED result stands, and --authorize then
+    says there is no saved payload.
+    """
+    try:
+        path = _gated_payload_path(payload.get("task_id"))
+        if claim is not None:
+            if result.get("state") not in {"DONE", "GATED"}:
+                _restore_claim(claim, path)
+                return
+            claim.unlink(missing_ok=True)
+            # A payload at `path` now was saved by a newer run while this one held the claim: it wins.
+        else:
+            path.unlink(missing_ok=True)  # an earlier run's payload never outlives a newer run
+        if result.get("state") != "GATED" or not result.get("prepared_gate_action"):
+            return
+        refs = {**(payload.get("durable_evidence_refs") or {}), **(result.get("emitted_evidence") or {})}
+        text = json.dumps(
+            {
+                "payload": {**payload, "durable_evidence_refs": refs} if refs else dict(payload),
+                "prepared_gate_action": result["prepared_gate_action"],
+            },
+            sort_keys=True,
+            default=str,
+        )
+        if _SECRET_SHAPED.search(text):
+            raise ValueError("payload contains a secret-shaped value; nothing is written to state")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".partial")
+        with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if claim is None:
+            os.replace(partial, path)
+            return
+        try:
+            os.link(partial, path)  # atomic: never over a newer run's payload
+        except FileExistsError:
+            pass
+        except OSError:  # no hard links on this filesystem
+            if not path.exists():
+                os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
+    except Exception as exc:
+        print(f"front-door warning: gated payload not saved for --authorize: {exc}", file=sys.stderr)
+
+
+def _restore_claim(claim: Path, path: Path) -> None:
+    """Put a claimed payload back, unless a newer GATED run saved one meanwhile. Never raises."""
+    try:
+        try:
+            os.link(claim, path)  # atomic: fails when a newer payload is already there
+        except FileExistsError:
+            pass  # the newer payload wins
+        except OSError:  # no hard links on this filesystem
+            if not path.exists():
+                os.replace(claim, path)
+                return
+        claim.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"front-door warning: claimed gated payload not restored: {exc}", file=sys.stderr)
+
+
+def _authorized_payload(task_id: str) -> tuple[dict, Path]:
+    """Claim the saved GATED payload and bind the Operator's authorization to its exact prepared action.
+
+    The claim is an atomic rename, so a second --authorize for the task finds
+    nothing to authorize while the first one runs. Returns the payload and the
+    claimed file, which _keep_gated_payload settles once the run ends.
+    """
+    path = _gated_payload_path(task_id)
+    claim = path.with_name(f"gated-payload.claimed-{os.getpid()}.json")
+    try:
+        os.rename(path, claim)
+    except FileNotFoundError:
+        raise ValueError(
+            f"no saved gated payload for task {task_id} at {path}; "
+            "--authorize applies only to a task whose last --execute-json run ended GATED"
+        ) from None
+    try:
+        saved = json.loads(claim.read_text(encoding="utf-8"))
+        payload = dict(saved["payload"])
+        if payload.get("task_id") != task_id:
+            raise ValueError(
+                f"saved gated payload at {path} belongs to task {payload.get('task_id')!r}, not {task_id!r}"
+            )
+        action = dict(saved["prepared_gate_action"]["action"])
+    except BaseException:
+        _restore_claim(claim, path)
+        raise
+    payload["done_supplemental"] = {
+        **(payload.get("done_supplemental") or {}),
+        "operator_authorization": {"authorized": True, "task_id": task_id, "action": action},
+    }
+    return payload, claim
 
 
 def main() -> int:
@@ -1135,6 +1248,14 @@ def main() -> int:
              "(route, then the canonical governed lifecycle)",
     )
     parser.add_argument(
+        "--authorize",
+        metavar="TASK_ID",
+        default=None,
+        help="apply the Operator's authorization to the task's last GATED "
+             "--execute-json run: reload its saved payload, bind the authorization "
+             "to the exact prepared gate action, and re-execute (#244)",
+    )
+    parser.add_argument(
         "--availability-json",
         default=None,
         help="optional provider_id -> LifecycleState name map for on-ramp "
@@ -1142,14 +1263,21 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if args.execute_json is not None:
+    if args.execute_json is not None and args.authorize is not None:
+        print("front-door error: pass --execute-json or --authorize, not both", file=sys.stderr)
+        return 1
+    if args.execute_json is not None or args.authorize is not None:
+        claim = payload = None
         try:
-            raw = args.execute_json
-            payload_path = Path(raw)
-            if payload_path.is_file():
-                payload = json.loads(payload_path.read_text(encoding="utf-8"))
+            if args.authorize is not None:
+                payload, claim = _authorized_payload(args.authorize)
             else:
-                payload = json.loads(raw)
+                raw = args.execute_json
+                payload_path = Path(raw)
+                if payload_path.is_file():
+                    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+                else:
+                    payload = json.loads(raw)
             if not isinstance(payload, dict):
                 raise ValueError("--execute-json must be a JSON object")
             from studio_factory_run import PhaseSpec
@@ -1180,16 +1308,22 @@ def main() -> int:
                 already_admitted=payload.get("already_admitted"),
                 durable_evidence_refs=payload.get("durable_evidence_refs"),
             )
-        except (ValueError, json.JSONDecodeError, OSError, KeyError, TypeError, DirectorBridgeError, CapabilityRouterError) as exc:
-            print(f"front-door error: {exc}", file=sys.stderr)
-            return 1
-        except Exception as exc:
+        except BaseException as exc:
+            if claim is not None:  # nothing was released: the payload stays authorizable
+                _restore_claim(claim, _gated_payload_path(args.authorize))
+            elif isinstance(payload, dict):  # a failed run still supersedes an earlier gated payload
+                try:
+                    _gated_payload_path(payload.get("task_id")).unlink(missing_ok=True)
+                except OSError:
+                    pass
             from studio_autonomous_execution import AutonomousExecutionError
-            if not isinstance(exc, AutonomousExecutionError):
+            if not isinstance(exc, (ValueError, json.JSONDecodeError, OSError, KeyError, TypeError,
+                                    DirectorBridgeError, CapabilityRouterError, AutonomousExecutionError)):
                 raise
             print(f"front-door error: {exc}", file=sys.stderr)
             return 1
         _record_terminal_event(result)
+        _keep_gated_payload(payload, result, claim)
         print(json.dumps(result, sort_keys=True, default=str))
         return 0
 

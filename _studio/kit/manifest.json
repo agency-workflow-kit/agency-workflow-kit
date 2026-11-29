@@ -3,8 +3,8 @@
   "manifest_status": "candidate",
   "kit": {
     "name": "agency-workflow-kit",
-    "version": "1.3.0",
-    "visibility": "public",
+    "version": "1.4.0-rc.1",
+    "visibility": "public-beta",
     "runtime_target": "claude-code",
     "runtime_readiness": "implementation_freeze_ready"
   },
@@ -17,7 +17,7 @@
       "name": "agency-director",
       "role": "director",
       "execution": "subagent",
-      "model": "claude-opus-5",
+      "model": "claude-opus-5-5",
       "effort": "high",
       "delegates": [
         "agency-researcher",
@@ -30,7 +30,7 @@
       "name": "agency-researcher",
       "role": "researcher",
       "execution": "subagent",
-      "model": "claude-sonnet-5",
+      "model": "claude-sonnet-5-5",
       "effort": "medium",
       "delegates": []
     },
@@ -38,7 +38,7 @@
       "name": "agency-coder",
       "role": "coder",
       "execution": "subagent",
-      "model": "claude-sonnet-5",
+      "model": "claude-sonnet-5-5",
       "effort": "high",
       "delegates": []
     },
@@ -46,7 +46,7 @@
       "name": "agency-resolver",
       "role": "resolver",
       "execution": "subagent",
-      "model": "claude-sonnet-5",
+      "model": "claude-sonnet-5-5",
       "effort": "high",
       "delegates": []
     },
@@ -54,7 +54,7 @@
       "name": "agency-critic",
       "role": "critic",
       "execution": "fresh-subagent",
-      "model": "claude-opus-5",
+      "model": "claude-opus-5-5",
       "effort": "high",
       "delegates": []
     }
@@ -126,7 +126,7 @@
         "baseline": {
           "kit_version": "37869d60533d8433105173c249a05578fcd8fc9a",
           "status": "complete",
-          "exact_candidate_note": "this field is the git commit SHA of the exact published candidate the task matrix ran on (public v1.3.0-rc.4, tag and public main commit 37869d60533d8433105173c249a05578fcd8fc9a), not a release-identity string, because that candidate predates this stable cut: now that manifest kit.version is 1.3.0, naming the bare major.minor.patch '1.3.0' here would read as dogfood having run on the stable release itself, which it did not. The baseline value is a 40-character commit SHA, which does not match G13's X.Y.Z[-label.N] release-identity pattern, so it needs no exemption. Separately, this manifest names the labelled identity 1.3.0-rc.4 (with and without the v prefix) both in this note and in its release-chronology notes; docs/release/public-export.json lists this manifest in release_history.files, and that listing exempts all of those mentions because 1.3.0-rc.4 is in release_history.releases. The exact label (tag v1.3.0-rc.4) and commit are also pinned in the linked record's Baseline table, which is not an exported file."
+          "exact_candidate_note": "this field is the git commit SHA of the exact published candidate the task matrix ran on (public v1.3.0-rc.4, tag and public main commit 37869d60533d8433105173c249a05578fcd8fc9a), not a release-identity string, because that candidate predates the stable 1.3.0 cut: once that cut set manifest kit.version to 1.3.0, naming the bare major.minor.patch '1.3.0' here would have read as dogfood having run on the stable release itself, which it did not. This 1.4.0-rc.1 cut carries the field unchanged. The baseline value is a 40-character commit SHA, which does not match G13's X.Y.Z[-label.N] release-identity pattern, so it needs no exemption. Separately, this manifest names the labelled identity 1.3.0-rc.4 (with and without the v prefix) both in this note and in its release-chronology notes; docs/release/public-export.json lists this manifest in release_history.files, and that listing exempts all of those mentions because 1.3.0-rc.4 (and 1.3.0) are in release_history.releases. The exact label (tag v1.3.0-rc.4) and commit are also pinned in the linked record's Baseline table, which is not an exported file."
         }
       },
       "blocks_internal_when": [
@@ -148,16 +148,17 @@
         "2026-10-25: dogfood complete and runtime-discovery-evidence (class C) accepted for the supported surface on the 1.2.0 baseline (docs/release/certification/dogfood/stable-1.2.0-task-matrix/README.md). The notes above record the internal cut binding as it was. release_gate.status and public_stable stay blocked; tag_or_release_authorized stays false.",
         "2026-11-23: dogfood and runtime-discovery-evidence (class C) re-run and re-accepted for the supported surface on the 1.3.0 baseline -- exact release candidate pinned in dogfood.baseline.exact_candidate_note and in the linked record (docs/release/certification/dogfood/stable-1.3.0-task-matrix/README.md) -- Operator decision to re-certify on 1.3.0 ahead of cutting stable rather than on the 1.2.0 baseline. The 1.2.0 record above stays as history. That re-run happened on the published 1.3.0-rc.4 candidate, before this stable cut existed; at that time this kit.version field and authorization_binding still described the then-current internal cut, not this stable cut.",
         "1.3.0-rc.4 was published as a public-beta prerelease (tag v1.3.0-rc.4, public main and tag commit 37869d60533d8433105173c249a05578fcd8fc9a).",
-        "1.3.0 is the stable release candidate (visibility public), advanced from the published 1.3.0-rc.4. Its publication (public main, tag v1.3.0, GitHub Release marked Latest) needs a separate Operator authorization; certification does not publish."
+        "1.3.0 was published as the stable release, marked Latest (tag v1.3.0, public main and tag commit 49776128a45b16ae25f83ab24eea8809279c9cdd).",
+        "1.4.0-rc.1 is a public-beta prerelease candidate (visibility public-beta) that starts the 1.4.0 line after the published stable 1.3.0. The Operator authorized preparing and recording this cut only; its publication (public main, tag v1.4.0-rc.1, GitHub prerelease) needs a separate Operator decision; certification does not publish. Dogfood on the 1.4.0 baseline has not started: the dogfood and runtime-discovery-evidence (class C) fields above are carried unchanged and describe the 1.3.0 baseline."
       ],
       "authorization_binding": {
-        "kit_version": "1.3.0",
-        "parent_commit": "7883a98f201978037f5219738f2281e635f7c102",
-        "provenance_record": "docs/release/certification/cut-1.3.0-provenance.json",
-        "exact_release_hashes_record": "docs/release/certification/cut-1.3.0-hashes.json",
-        "install_identity_record": "docs/release/certification/cut-1.3.0-install-identity.json",
+        "kit_version": "1.4.0-rc.1",
+        "parent_commit": "0609749df9445c26452d37eac806fece0c6de6c1",
+        "provenance_record": "docs/release/certification/cut-1.4.0-rc.1-provenance.json",
+        "exact_release_hashes_record": "docs/release/certification/cut-1.4.0-rc.1-hashes.json",
+        "install_identity_record": "docs/release/certification/cut-1.4.0-rc.1-install-identity.json",
         "tree_oid_policy": "not_embedded",
-        "identity_blobs_field": "docs/release/certification/cut-1.3.0-hashes.json#identity_blobs",
+        "identity_blobs_field": "docs/release/certification/cut-1.4.0-rc.1-hashes.json#identity_blobs",
         "note": "authorized true only for kit_version + parent_commit + identity_blobs + tree_oid_policy not_embedded + provenance/hash/install-identity records. Land is valid only when HEAD^{tree} equals a fresh write-tree of this exact index; that OID is not stored inside the tree. release_gate.status and public_stable remain blocked; tag_or_release_authorized remains false."
       }
     },
@@ -280,7 +281,7 @@
         "evidence": [
           "_studio/kit/adapters/claude-code/README.md",
           "docs/release/checklist.md",
-          "docs/release/certification/cut-1.3.0-provenance.json",
+          "docs/release/certification/cut-1.4.0-rc.1-provenance.json",
           "docs/release/certification/runtime-live-20260923.md",
           "docs/release/certification/runtime-live-20260923.json"
         ],
@@ -293,7 +294,7 @@
         "evidence": [
           "_studio/kit/manifest.json",
           "docs/release/checklist.md",
-          "docs/release/certification/cut-1.3.0-hashes.json"
+          "docs/release/certification/cut-1.4.0-rc.1-hashes.json"
         ],
         "internal_cut_still_produces": true
       },

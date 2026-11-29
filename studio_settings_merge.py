@@ -57,8 +57,25 @@ from studio_installer import _atomic_write
 
 REQUIRED_BG_ISOLATION = "worktree"
 REQUIRED_BASE_REF = "head"
-GATE_COMMAND = 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/studio_worktree_gate.py"'
+# #240: the hook command finds the gate script at $CLAUDE_PROJECT_DIR first,
+# then at the git root of the hook's working directory (a stale
+# $CLAUDE_PROJECT_DIR, e.g. after a session moves folders), and when neither
+# exists it warns on stderr and exits 0. A bare `python3 <path>` exits 2 on a
+# missing file, and Claude Code treats exit 2 as a block on every gated call.
+# Exit 0 matches the gate's own fail-open posture on internal errors.
+# $CLAUDE_PROJECT_DIR stays first so an unactivated linked worktree never
+# borrows its primary checkout's gate (the git root there is the worktree).
+GATE_COMMAND = (
+    'f="$CLAUDE_PROJECT_DIR/.claude/hooks/studio_worktree_gate.py"; '
+    '[ -f "$f" ] || f="$(git rev-parse --show-toplevel 2>/dev/null)/.claude/hooks/studio_worktree_gate.py"; '
+    '[ -f "$f" ] && exec python3 "$f"; '
+    'echo "studio_worktree_gate.py not found (CLAUDE_PROJECT_DIR=$CLAUDE_PROJECT_DIR); '
+    'Workflow Kit gate skipped" >&2; exit 0'
+)
 GATE_MARKER = "studio_worktree_gate.py"
+# The command every release up to 1.3.0 composed into all five hook entries,
+# superseded by GATE_COMMAND (#240) and migrated on re-activation.
+PRE_240_GATE_COMMAND = 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/studio_worktree_gate.py"'
 # (matcher, command) entries composition requires: the worktree Bash gate and,
 # on the same script, the #116 model-pin gate for Agent delegations and the
 # A2 specialist finish gate and the Resolver lessons gate on SubagentHandback.
@@ -83,8 +100,13 @@ REQUIRED_ATTRIBUTION = {"commit": "", "pr": ""}
 # A `/` rule names one path, so `/.env` covers only the root file; the
 # `/**/` pair, also anchored at the project root, matches at any depth, so
 # a `.env` in a sibling directory stays denied after a `cd`.
+# #254: Claude Code's native deny rule for the Critic ledger's default
+# location. It blocks Claude's file tools and Bash redirects into it, and
+# feeds `sandbox.filesystem.denyWrite` when the sandbox is enabled; the gate
+# itself, a hook process, still writes it.
+CRITIC_LEDGER_DENY = "Edit(~/.local/state/agency-workflow-kit/critic-ledger/**)"
 REQUIRED_DENY = ("Read(./.env)", "Read(./.env.*)", "Read(/.env)", "Read(/.env.*)",
-                 "Read(/**/.env)", "Read(/**/.env.*)")
+                 "Read(/**/.env)", "Read(/**/.env.*)", CRITIC_LEDGER_DENY)
 # #195 (B10): the A2 finish gate runs in `enforce` mode in a Kit-activated
 # project. Claude Code passes settings `env` to hook subprocesses; an
 # Operator's other mode belongs in settings.local.json, which wins.
@@ -106,7 +128,10 @@ LEGACY_DEFAULT_AGENT = "agency-director"
 # superseded by GATE_COMMAND when the script moved to .claude/hooks/.
 LEGACY_GATE_HOOKS = {
     ("Bash", 'python3 "$CLAUDE_PROJECT_DIR/studio_worktree_gate.py"'),
+    *((matcher, PRE_240_GATE_COMMAND) for matcher in ("Bash", "Agent", "SubagentHandback")),
 }
+# Superseded commands on the matcher-less Stop/SubagentStop entries.
+LEGACY_STOP_GATE_COMMANDS = frozenset({PRE_240_GATE_COMMAND})
 
 
 class SettingsMergeError(RuntimeError):
@@ -309,6 +334,25 @@ def compose_worktree_isolation_settings(existing: dict) -> dict:
             elif not isinstance(entries, list):
                 conflicts.append({"field": f"hooks.{event}", "required": "array", "existing": entries})
                 continue
+            migrated_entries = []
+            for entry in entries:
+                if not (isinstance(entry, dict) and isinstance(entry.get("hooks"), list)):
+                    migrated_entries.append(entry)
+                    continue
+                kept = []
+                for hook in entry["hooks"]:
+                    command = hook.get("command") if isinstance(hook, dict) else None
+                    if isinstance(command, str) and command in LEGACY_STOP_GATE_COMMANDS:
+                        migrations.append({"field": f"hooks.{event}", "removed": {"command": command}})
+                        continue
+                    kept.append(hook)
+                if kept:
+                    migrated_entries.append({**entry, "hooks": kept})
+            if migrated_entries != entries:
+                entries = migrated_entries
+                hooks = dict(hooks)
+                hooks[event] = entries
+                settings["hooks"] = hooks
             commands = [
                 hook.get("command")
                 for entry in entries if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)

@@ -1002,9 +1002,12 @@ def main() -> int:
                 return 1
             result = check_activation_state(rendered_dir, args.project, global_root)
         result["ci_budget"] = ci_budget_report(args.project)
+        result["sandbox"] = sandbox_report(args.project, global_root)
         print(json.dumps(result, sort_keys=True))
         for line in _ci_budget_summary(result["ci_budget"]):
             print(line, file=sys.stderr)
+        if result["sandbox"]["warning"]:
+            print(result["sandbox"]["warning"], file=sys.stderr)
         if result["state"] == "ACTIVATED":
             print(f"ACTIVATED: {args.project.resolve()}", file=sys.stderr)
         else:
@@ -1022,9 +1025,12 @@ def main() -> int:
         print(f"activation error: {exc}", file=sys.stderr)
         return 1
 
+    result["sandbox"] = sandbox_report(args.project, global_root)
     print(json.dumps(result, sort_keys=True))
     state = result["activation"]["state"]
-    # Human verdict on stderr; stdout stays the JSON contract.
+    # Warnings first, then the human verdict on stderr; stdout stays the JSON contract.
+    if result["sandbox"]["warning"]:
+        print(result["sandbox"]["warning"], file=sys.stderr)
     if state == "ACTIVATED":
         print(f"ACTIVATED: {args.project.resolve()}\nNext: cd {args.project.resolve()} && claude", file=sys.stderr)
     else:
@@ -1051,6 +1057,37 @@ def _ci_budget_summary(report: dict) -> list[str]:
         return [f"CI budget not checked: {report['error']}"]
     lines = [f"CI-minute risk: {r['workflow']}: {r['risk']} ({r['detail']})" for r in report["risks"]]
     return lines or ["CI-minute risks: none found"]
+
+
+SANDBOX_WARNING = (
+    "warning: Claude Code's sandbox is off (sandbox.enabled is not true in the user, project or local "
+    "settings). The Critic ledger and the Critic transcripts the merge gate trusts are OS-protected only "
+    "with the sandbox on: then sandboxed Bash can write only the working directory, the temp directory "
+    "and directories you add. Activation does not change this setting; turn it on with /sandbox or "
+    "\"sandbox\": {\"enabled\": true} in your settings."
+)
+
+
+def sandbox_report(project_root: Path, global_root: Path) -> dict:
+    """#264: whether Claude Code's sandbox is on for this project, read from
+    the user (<global_root>/settings.json), project (.claude/settings.json)
+    and local (.claude/settings.local.json) layers, local winning. A
+    missing, malformed or non-boolean value counts as unset. Read-only:
+    activation never changes a sandbox setting."""
+    layers = (("user", Path(global_root) / "settings.json"),
+              ("project", Path(project_root) / ".claude" / "settings.json"),
+              ("local", Path(project_root) / ".claude" / "settings.local.json"))
+    enabled, source = False, None
+    for name, path in layers:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        sandbox = data.get("sandbox") if isinstance(data, dict) else None
+        value = sandbox.get("enabled") if isinstance(sandbox, dict) else None
+        if isinstance(value, bool):
+            enabled, source = value, name
+    return {"enabled": enabled, "source": source, "warning": None if enabled else SANDBOX_WARNING}
 
 
 def _settings_error_reason(error: str | None) -> str | None:

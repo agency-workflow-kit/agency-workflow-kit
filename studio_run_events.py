@@ -247,6 +247,14 @@ def durable_event_log_path(run_id: str, *, project=None, state_base: Path | None
     return durable_runs_root(project=project, state_base=state_base) / run_id / "events.jsonl"
 
 
+def durable_gated_payload_path(run_id: str, *, project=None, state_base: Path | None = None) -> Path:
+    """Where the Front Door keeps a GATED run's input payload for
+    `studio_front_door.py --authorize` (#244): next to the run's event
+    log, but a separate file, because orchestration never reads the
+    event log. Path only -- this module neither writes nor reads it."""
+    return durable_runs_root(project=project, state_base=state_base) / run_id / "gated-payload.json"
+
+
 def run_log_search_roots(*, project=None, state_base: Path | None = None) -> list[Path]:
     """Both directories a run's events.jsonl may live under, durable
     first: the durable root (every run started after INVARIANT 2) and

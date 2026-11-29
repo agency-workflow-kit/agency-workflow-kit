@@ -599,6 +599,9 @@ def ci_risks(project_root, config: dict | None = None) -> list[dict]:
         if "push" not in events and not on_pr:
             continue
         rel = path.relative_to(root).as_posix()
+        # Whole-line comments only: inline "#" can sit inside a quoted string. A "#" line
+        # inside a run block is a shell comment, so it does not run either.
+        text = re.sub(r"(?m)^\s*#.*$", "", text)
 
         def add(risk: str, detail: str) -> None:
             risks.append({"workflow": rel, "risk": risk, "detail": detail})

@@ -84,13 +84,16 @@ value at the same setting, is never silently overwritten.
 Wiring reference (installed path, via $CLAUDE_PROJECT_DIR: a plain
 relative path breaks once EnterWorktree has switched the session's cwd
 into a worktree that doesn't contain this script -- confirmed by a
-real pilot; Claude Code itself detects and reports this):
+real pilot; Claude Code itself detects and reports this). Since #240 the
+composed command also falls back to the git root when
+$CLAUDE_PROJECT_DIR is stale, and warns and exits 0 when the script is
+missing; studio_settings_merge.GATE_COMMAND is the source of truth:
 
     "hooks": {
       "PreToolUse": [
         {"matcher": "Bash", "hooks": [
           {"type": "command",
-           "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/studio_worktree_gate.py\""}
+           "command": "<GATE_COMMAND from studio_settings_merge.py>"}
         ]}
       ]
     }
@@ -210,10 +213,13 @@ first handback is still denied.
 """
 from __future__ import annotations
 
+import calendar
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -322,6 +328,30 @@ HANDBACK_TOOL = "SubagentHandback"
 FINISH_GATE_ENV = "STUDIO_FINISH_GATE"
 FINISH_GATE_LEDGER_ENV = "STUDIO_FINISH_GATE_LEDGER_DIR"
 FINISH_GATE_MAX_DENIES = 3
+# #243 Critic handback gate: an agency-critic handback must carry the
+# critic-verdict JSON (schemas/critic-verdict.schema.json); every valid
+# verdict is appended to a per-repository Critic ledger that the Critic
+# round cap (#242) and the merge gate (#241) read.
+CRITIC_AGENT = "agency-critic"
+CRITIC_LEDGER_ENV = "STUDIO_CRITIC_LEDGER_DIR"
+CRITIC_VERDICTS = ("PASS", "FAIL", "BLOCKED_INCONCLUSIVE")
+CRITIC_RESULTS = ("pass", "fail", "inconclusive")
+_REVISION_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+# #242: FAIL verdicts since the last PASS after which a new Critic for the
+# same work order is blocked; STUDIO_CRITIC_ROUND_CAP=off disables the cap.
+CRITIC_MAX_FAILS = 3
+CRITIC_ROUND_CAP_ENV = "STUDIO_CRITIC_ROUND_CAP"
+# #254: the round cap ignores ledger rows older than this many days, so a
+# reused work id is not capped forever. The merge gate's PASS lookup is
+# by exact revision and keeps every row.
+CRITIC_LEDGER_RETENTION_DAYS = 90
+# #241: STUDIO_MERGE_GATE=off disables the merge gate for a project that
+# does not use the Critic.
+MERGE_GATE_ENV = "STUDIO_MERGE_GATE"
+# #264: a longer Bash command is denied before any lexing; one 2.2 MB token
+# cost about 79 s in shlex, past Claude Code's 60 s hook timeout.
+MAX_COMMAND_CHARS = 256 * 1024
+_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _CRITERION_ID_RE = re.compile(r"(?m)^[ \t]*-[ \t]*\[([A-Za-z0-9][A-Za-z0-9._-]{0,40})\][ \t]+\S")
 _JSON_FENCE_RE = re.compile(r"```json[ \t]*\r?\n(.*?)```", re.S)
 
@@ -487,6 +517,94 @@ def _extract_bash_command(payload: dict) -> str:
     return ""
 
 
+# #71 (Operator, 2026-11-25): commands a Director may run in the shared
+# checkout without EnterWorktree, because none of them can write.
+READ_ONLY_COMMANDS = frozenset({"pwd", "ls", "echo", "cat", "head", "tail", "wc"})
+READ_ONLY_GIT = frozenset({"status", "rev-parse", "log", "diff", "show", "ls-files", "describe", "merge-base"})
+# Only a whole `2>&1`-style dup or a redirect to exactly /dev/null; anchored so
+# `>&2tmp` or `>/dev/nullfoo` never loses its `>` and leaves a filename behind.
+_HARMLESS_REDIRECT_RE = re.compile(r"(?<!\S)[0-9]?>(?:&[0-9]|[ \t]*/dev/null)(?=$|[\s;&|])")
+
+
+def _git_read_only(args: list[str], cwd: str) -> bool:
+    index = 0
+    target = None
+    while index < len(args) and args[index].startswith("-"):
+        if args[index] == "-C" and index + 1 < len(args):
+            # git resolves each -C relative to the previous one; only the final
+            # directory matters, and it must be this repository (its main
+            # checkout or a linked worktree): a foreign repo's config
+            # (diff.external, textconv) would run code.
+            target = os.path.realpath(os.path.join(target or cwd, args[index + 1]))
+            index += 2
+        elif args[index] in ("--no-pager", "-P"):
+            index += 1
+        else:
+            return False  # -c, --git-dir, --exec-path ... can change what git runs
+    if index >= len(args):
+        return False
+    if target is not None:
+        here = _repo_key(cwd)
+        if here is None or _repo_key(target) != here:
+            return False
+    sub, rest = args[index], args[index + 1:]
+    if any(a in ("-o", "--output", "--ext-diff") or a.startswith("--output=") for a in rest):
+        return False
+    if sub in READ_ONLY_GIT:
+        return True
+    positional = [a for a in rest if not a.startswith("-")]
+    if sub == "worktree":
+        return rest[:1] == ["list"]
+    if sub == "remote":
+        return all(a in ("-v", "--verbose") for a in rest)
+    if sub == "branch":
+        listing = {"--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+                   "--show-current", "--contains", "--merged", "--no-merged"}
+        return not positional and all(a in listing for a in rest)
+    if sub == "symbolic-ref":
+        return len(positional) == 1 and all(a in ("-q", "--quiet", "--short") or not a.startswith("-") for a in rest)
+    return False
+
+
+def _director_read_only(command: object, cwd: str) -> bool:
+    """True only when every simple command in the line is on the read-only
+    allowlist: no output redirection (bar 2>&1 and /dev/null), no command
+    substitution, no environment assignment, no unlisted command."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    stripped = _HARMLESS_REDIRECT_RE.sub(" ", _shell_prepass(command))
+    if _shell_scan(command)[1]:
+        return False  # $'...', $"...", backticks or =( ): quoting the scan does not model
+    if any(token in stripped for token in (">", "<", "$(", "`", "\\\n", "=(", "${")):
+        return False
+    for line in stripped.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        lexer.commenters = ""  # comments were removed on the raw text by _shell_prepass
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            return False
+        segment: list[str] = []
+        for token in tokens + [";"]:
+            if token and set(token) <= set(";&|"):
+                if token not in (";", "&&", "||", "|"):
+                    return False  # a background `&` or an odd operator
+                if segment:
+                    head = segment[0]
+                    if _ENV_ASSIGNMENT_RE.match(head):
+                        return False
+                    if head == "git":
+                        if not _git_read_only(segment[1:], cwd):
+                            return False
+                    elif head not in READ_ONLY_COMMANDS:
+                        return False
+                segment = []
+            else:
+                segment.append(token)
+    return True
+
+
 def _command_retargets_scm(command: str, cwd: str) -> str | None:
     """Return a reason if the Bash command overrides SCM targeting.
 
@@ -553,6 +671,800 @@ def _agent_model_override(payload: dict) -> str | None:
         "frontmatter model pin; a per-invocation model override needs a recorded "
         "escalation and none exists. Retry the same Agent call without `model`.\n"
     )
+
+
+def _critic_round_cap(payload: dict) -> str | None:
+    """#242: block a new agency-critic for a work order whose Critic ledger
+    holds CRITIC_MAX_FAILS FAIL verdicts since its last PASS. An unmarked
+    Critic, an unreadable ledger or STUDIO_CRITIC_ROUND_CAP=off never blocks."""
+    if os.environ.get(CRITIC_ROUND_CAP_ENV) == "off":
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict) or tool_input.get("subagent_type") != CRITIC_AGENT:
+        return None
+    prompt = tool_input.get("prompt")
+    markers = set(WORK_ORDER_ID_LINE.findall(
+        _strip_fenced_blocks(prompt if isinstance(prompt, str) else "", keep_unclosed=True)))
+    if len(markers) != 1:
+        return None
+    work_id = markers.pop()
+    failed_runs: list = []
+    now = time.time()
+    for row in _critic_rows(payload.get("cwd")):
+        # #255: an unmarked row (marked False) cannot cap or reset a work
+        # order; rows written before #255 have no field and still count.
+        if row.get("work_id") != work_id or row.get("marked") is False or _row_is_stale(row, now):
+            continue
+        if row.get("verdict") == "PASS":
+            failed_runs = []
+        elif row.get("verdict") == "FAIL":
+            # One Critic run (agent_id) counts once, however many rows it left.
+            run = row.get("agent_id") or len(failed_runs)
+            if run not in failed_runs:
+                failed_runs.append(run)
+    fails = len(failed_runs)
+    if fails < CRITIC_MAX_FAILS:
+        return None
+    return (
+        f"CRITIC ROUND CAP: work order {work_id} has {fails} FAIL Critic runs since its last PASS "
+        f"(cap {CRITIC_MAX_FAILS}), so another agency-critic round is blocked. Stop and escalate to "
+        "the Operator with the findings that keep failing: the acceptance criteria, the approach or "
+        f"the work order itself needs a decision. The Operator can set {CRITIC_ROUND_CAP_ENV}=off "
+        "(session env or .claude/settings.local.json \"env\") to allow more rounds.\n"
+    )
+
+
+_SEPARATOR_CHARS = set(";&|(){}\n")
+_HEREDOC_STOP = set(" \t\r\n;&|()<>")
+
+
+def _heredoc_word(command: str, j: int) -> tuple[str, int, bool]:
+    """(word, end, unmodelled): the heredoc delimiter starting at j, as the
+    shell computes it: the whole word with its quotes and backslashes removed
+    (`EOF"x"` and `E'O'F` give EOFx and EOF). ("", j, False) when there is no
+    word or a quote never closes. unmodelled when the word holds a backslash-newline,
+    `$(`, `${` or a backtick, whose word the shell builds differently."""
+    word: list[str] = []
+    k, n = j, len(command)
+    while k < n and command[k] not in _HEREDOC_STOP:
+        c = command[k]
+        if command.startswith(("\\\n", "\\\r\n", "$(", "${", "`", "$'", '$"'), k):
+            return "", k, True
+        if c in "'\"":
+            close = command.find(c, k + 1)
+            if close == -1:
+                return "", j, False
+            segment = command[k + 1:close]
+            word.append(segment if c == "'" else re.sub(r'\\([\\"$`])', r"\1", segment))
+            k = close + 1
+        elif c == "\\" and k + 1 < n:
+            word.append(command[k + 1])
+            k += 2
+        else:
+            word.append(c)
+            k += 1
+    return "".join(word), k, False
+
+
+
+
+def _shell_prepass(command: str) -> str:
+    return _shell_scan(command)[0]
+
+
+def _shell_scan(command: str) -> tuple[str, bool]:
+    """(text, unmodelled): the command with shell comments and here-document
+    bodies removed, and whether it uses a construct the scan does not model
+    (an unquoted `$'...'`, `$"..."`, backticks, `=(`, a heredoc delimiter
+    built from an expansion or continuation, or a heredoc no line closes). Removal is
+    decided on the raw text the way the shell decides it: a `#` starts a
+    comment only at an unquoted word start, and `<<WORD` opens a heredoc
+    only outside quotes (but inside `$(...)`, also within double quotes).
+    Quotes, escapes and everything else are kept for the lexer."""
+    out: list[str] = []
+    # "'", '"', "$(" or "((": the open quoting / substitution / arithmetic contexts
+    stack: list[str] = []
+    unmodelled = False
+    pending: list[tuple[bool, str]] = []
+    # True where an unquoted, unescaped word may begin: the shell starts a
+    # comment only there. Tracked as state so `a\\ #b` (escaped space) is one word.
+    at_word_start = True
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        top = stack[-1] if stack else None
+        if top in ("'", '"'):
+            at_word_start = False
+        if top == "'":
+            out.append(c)
+            if c == "'":
+                stack.pop()
+            i += 1
+            continue
+        if top == "((":
+            # arithmetic: `<<` is a shift and `#` a base, never a heredoc or comment
+            if command.startswith("))", i):
+                stack.pop()
+                out.append("))")
+                at_word_start = False
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+            continue
+        if top == '"':
+            if c == "`":
+                unmodelled = True  # command substitution in backticks is not modelled
+            if c == "\\" and i + 1 < n:
+                out.append(command[i:i + 2])
+                i += 2
+                continue
+            if command.startswith("$((", i):
+                stack.append("((")
+                out.append("$((")
+                i += 3
+                continue
+            if command.startswith("$(", i):
+                stack.append("$(")
+                out.append("$(")
+                i += 2
+                continue
+            out.append(c)
+            if c == '"':
+                stack.pop()
+            i += 1
+            continue
+        # unquoted: top level or inside $( ... )
+        if command.startswith(("$'", '$"'), i) or c == "`" or (command.startswith("=(", i) and at_word_start):
+            unmodelled = True  # ANSI-C/locale quoting, zsh =( ), backticks: not modelled here
+        if command.startswith("$((", i) or (command.startswith("((", i) and at_word_start):
+            stack.append("((")
+            prefix = "$((" if c == "$" else "(("
+            out.append(prefix)
+            i += len(prefix)
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(command[i:i + 2])
+            at_word_start = False
+            i += 2
+            continue
+        if c in "'\"":
+            stack.append(c)
+            out.append(c)
+            at_word_start = False
+            i += 1
+            continue
+        if command.startswith("$(", i):
+            stack.append("$(")
+            out.append("$(")
+            at_word_start = True
+            i += 2
+            continue
+        if c == ")" and top == "$(":
+            stack.pop()
+            out.append(c)
+            at_word_start = False  # a command substitution is part of its word
+            i += 1
+            continue
+        if c == "#" and at_word_start:
+            newline = command.find("\n", i)
+            i = n if newline == -1 else newline
+            continue
+        if (command.startswith("<<", i) and not command.startswith("<<<", i)
+                and (i == 0 or command[i - 1] != "<")):
+            j = i + 2
+            tabs = command.startswith("-", j)
+            j += 1 if tabs else 0
+            while j < n and command[j] in " \t":
+                j += 1
+            word, end, odd = _heredoc_word(command, j)
+            unmodelled = unmodelled or odd
+            if word:
+                pending.append((tabs, word))
+                out.append(command[i:end])
+                at_word_start = False
+                i = end
+                continue
+        if c == "\n" and pending:
+            out.append("\n")
+            at_word_start = True
+            i += 1
+            while pending and i < n:
+                newline = command.find("\n", i)
+                line = command[i:] if newline == -1 else command[i:newline]
+                i = n if newline == -1 else newline + 1
+                tabs, word = pending[0]
+                body = line.rstrip("\r")
+                if (body.lstrip("\t") if tabs else body) == word:
+                    pending.pop(0)
+            if pending:
+                unmodelled = True  # no line closes the heredoc: do not let it swallow the rest
+            continue
+        out.append(c)
+        at_word_start = c in " \t\r\n;&|()"
+        i += 1
+    return "".join(out), unmodelled
+
+
+def _shell_segments(command: str) -> list[list[str]] | None:
+    """Each simple command in a Bash command as argv tokens. Comments and
+    heredoc bodies are removed on the raw text first (_shell_prepass), then
+    `\\`-continuations are joined and the whole command is lexed once (so a
+    quoted string may span lines), split on newlines, ; & | operators and
+    ( ) { } grouping; leading VAR=value assignments are dropped (`env`
+    and other wrappers are unwrapped by _expand_command).
+    None when the command cannot be lexed (an unbalanced quote), so a
+    caller can fail closed instead of skipping it."""
+    stripped, unmodelled = _shell_scan(command)
+    if unmodelled:
+        return None
+    text = re.sub(r"\\\r?\n", " ", stripped)
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""  # comments were removed on the raw text
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens + [";"]:
+        if token and set(token) <= _SEPARATOR_CHARS:
+            while current and _ENV_ASSIGNMENT_RE.match(current[0]):
+                current.pop(0)
+            if current:
+                segments.append(current)
+            current = []
+        else:
+            current.append(token)
+    return segments
+
+
+def _git_out(directory: str, *args: str) -> str | None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        probe = subprocess.run(["git", *args], cwd=directory, capture_output=True, text=True,
+                               timeout=GIT_PROBE_TIMEOUT_SECONDS, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return probe.stdout.strip() if probe.returncode == 0 and probe.stdout.strip() else None
+
+
+def _base_branches(directory: str) -> set[str]:
+    """origin/HEAD's branch when known, else main, else master."""
+    head = _git_out(directory, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if head and head.startswith("refs/remotes/origin/"):
+        return {head[len("refs/remotes/origin/"):]}
+    for name in ("main", "master"):
+        if _git_out(directory, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}"):
+            return {name}
+    return {"main"}
+
+
+def _same_revision(found: object, wanted: str) -> bool:
+    """Equal SHAs, or one a 7+ character prefix of the other."""
+    if not isinstance(found, str):
+        return False
+    found, wanted = found.strip().lower(), wanted.strip().lower()
+    return min(len(found), len(wanted)) >= 7 and (found.startswith(wanted) or wanted.startswith(found))
+
+
+CRITIC_TRANSCRIPT_MAX_BYTES = 50 * 1024 * 1024  # read at most the last 50 MB of a Critic transcript (#264)
+CRITIC_TRANSCRIPT_SECONDS = 5.0  # and spend at most this long confirming PASS rows
+
+
+def _claude_projects_dirs() -> list[str]:
+    """Where Claude Code writes session transcripts: ~/.claude/projects, or
+    $CLAUDE_CONFIG_DIR/projects."""
+    roots = [os.path.join(os.path.expanduser("~"), ".claude")]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        roots.append(os.environ["CLAUDE_CONFIG_DIR"])
+    return [os.path.realpath(os.path.join(root, "projects")) for root in roots]
+
+
+def _transcript_confirms(row: dict, revision: str, deadline: float) -> bool:
+    """#264: whether the Critic run that wrote this PASS row handed back a PASS
+    for `revision`, per its own subagent transcript. The row's session
+    transcript must sit under Claude Code's projects directory, which the
+    sandbox keeps unwritable for Bash; a row without one confirms nothing."""
+    transcript = row.get("transcript")
+    if not isinstance(transcript, str) or not transcript:
+        return False
+    roots = _claude_projects_dirs()
+
+    def contained(candidate: str) -> bool:
+        return any(os.path.realpath(candidate).startswith(root + os.sep) for root in roots)
+
+    # Resolve first and use only the resolved path, then check the located
+    # subagent file and its sidecar too, so no symlink at any level can point
+    # the read outside the projects directory (#266 Critic B1).
+    real = os.path.realpath(transcript)
+    if not contained(real):
+        return False
+    payload = {"transcript_path": real, "agent_id": row.get("agent_id")}
+    path = _subagent_transcript(payload)
+    if path is None or not contained(path):
+        return False
+    path = os.path.realpath(path)
+    # The run must have been an agency-critic, per the agent-<id>.meta.json
+    # Claude Code writes beside every subagent transcript (#266 Critic N1).
+    meta = path[: -len(".jsonl")] + ".meta.json"
+    try:
+        if not contained(meta):
+            return False
+        with open(meta, encoding="utf-8") as handle:
+            if json.load(handle).get("agentType") != CRITIC_AGENT:
+                return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    brief = _strip_fenced_blocks(_subagent_brief(payload) or "", keep_unclosed=True)
+    markers = set(WORK_ORDER_ID_LINE.findall(brief))
+    work_id = markers.pop() if len(markers) == 1 else None
+    criterion_ids = list(dict.fromkeys(_CRITERION_ID_RE.findall(brief))) if work_id else []
+    try:
+        with open(path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size > CRITIC_TRANSCRIPT_MAX_BYTES:
+                handle.seek(size - CRITIC_TRANSCRIPT_MAX_BYTES)
+                handle.readline()  # drop the partial first line
+            for line in handle:
+                if time.monotonic() > deadline:
+                    return False
+                if HANDBACK_TOOL.encode() not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "assistant":
+                    continue
+                content = _record_content(record)
+                for item in content if isinstance(content, list) else []:
+                    if not (isinstance(item, dict) and item.get("type") == "tool_use"
+                            and item.get("name") == HANDBACK_TOOL and isinstance(item.get("input"), dict)):
+                        continue
+                    result = _specialist_result(item["input"].get("message"))
+                    # Only a handback the Critic gate would accept confirms (#266 Critic N1).
+                    if (result and result.get("verdict") == "PASS" and _same_revision(
+                            result.get("reviewed_revision") or result.get("verified_revision"), revision)
+                            and not _critic_problems(result, work_id, criterion_ids)):
+                        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _critic_passed(cwd: str, revision: str) -> bool:
+    """A PASS row for `revision` that the Critic's own transcript confirms."""
+    deadline = time.monotonic() + CRITIC_TRANSCRIPT_SECONDS
+    return any(row.get("verdict") == "PASS" and _same_revision(row.get("revision"), revision)
+               and _transcript_confirms(row, revision, deadline) for row in _critic_rows(cwd))
+
+
+# #253: wrappers that run the rest of their argv; the value-taking options of each.
+_PREFIX_WRAPPERS = {
+    "nohup": set(), "builtin": set(), "command": set(), "exec": {"-a"},
+    "time": {"-f", "-o", "--format", "--output"}, "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "env": {"-u", "--unset", "-C", "--chdir"},
+}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+_GRAPHQL_MERGE_RE = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch|enqueuePullRequest")
+def _decode_ansi(text: str) -> str:
+    """Text as the shell would spell it after $'...' processing, for name
+    matching only: \\x, \\u, \\U and octal escapes are decoded and a $ before a
+    quote is dropped, so pu$'s'h reads push and $'\\x63' reads c (#256)."""
+    def code(match: re.Match) -> str:
+        try:
+            return chr(int(match.group(2), 8 if match.group(1) == "" else 16))
+        except (ValueError, OverflowError):
+            return match.group(0)
+    text = re.sub(r"\\(x|u|U|)([0-9a-fA-F]{1,8})", lambda m: code(m) if (
+        (m.group(1) == "" and re.fullmatch(r"[0-7]{1,3}", m.group(2))) or
+        (m.group(1) == "x" and len(m.group(2)) <= 2) or (m.group(1) == "u" and len(m.group(2)) <= 4) or
+        m.group(1) == "U") else m.group(0), text)
+    return re.sub(r"\$(?=['\"])", "", text)
+
+
+_TRIGGER_RE = re.compile(r"\b(merge|push|gh|git)\b|graphql", re.IGNORECASE)
+_MERGE_WORDS_RE = re.compile(r"\b(merge|push)\b|" + _GRAPHQL_MERGE_RE.pattern)
+
+
+def _strip_wrapper(name: str, args: list[str]) -> list[str]:
+    """The command a prefix wrapper runs: its argv after the wrapper's own options."""
+    index = 0
+    while index < len(args) and args[index].startswith("-") and args[index] != "-":
+        option = args[index]
+        if option == "--":
+            index += 1
+            break
+        if name == "command" and option in ("-v", "-V"):
+            return []  # a lookup, not an execution
+        if name == "env" and option in ("-S", "--split-string") and index + 1 < len(args):
+            try:
+                return shlex.split(args[index + 1]) + args[index + 2:]
+            except ValueError:
+                return args[index + 1:]
+        index += 2 if option.split("=", 1)[0] in _PREFIX_WRAPPERS[name] and "=" not in option else 1
+    if name == "env":
+        while index < len(args) and (args[index] == "-" or _ENV_ASSIGNMENT_RE.match(args[index])):
+            index += 1
+    if name == "timeout" and index < len(args):
+        index += 1  # the duration
+    return args[index:]
+
+
+def _expand_command(argv: list[str], depth: int = 0, cwd: str = "") -> tuple[list[list[str]], bool]:
+    """(the simple commands argv actually runs, unresolvable). Prefix wrappers
+    are stripped, `sh -c`/`eval` strings are split into their own commands
+    (two levels deep), and a runner (xargs, parallel, find -exec) that would
+    build a git/gh merge or push at run time is unresolvable (#253)."""
+    while argv and os.path.basename(argv[0]).lower() in _PREFIX_WRAPPERS:
+        argv = _strip_wrapper(os.path.basename(argv[0]).lower(), argv[1:])
+    if not argv:
+        return [], False
+    name = os.path.basename(argv[0]).lower()  # GIT, BASH: case-insensitive filesystems (#256)
+    text = None
+    if name == "eval":
+        text = " ".join(argv[1:])
+    elif name in _SHELLS:
+        # Positive model: SHELL [options] -c STRING [args], or SHELL FILE with
+        # FILE an existing script (documented as not seen). Anything else --
+        # stdin, a here-string or redirect, an operand that is not a file --
+        # cannot be checked (#253).
+        index, command_mode, stdin = 1, False, False
+        while index < len(argv):
+            arg = argv[index]
+            if arg in ("--", "-"):
+                index += 1
+                stdin = stdin or (arg == "-" and not command_mode)
+                break
+            if arg in ("--rcfile", "--init-file"):
+                index += 2
+                continue
+            if arg.startswith("--"):
+                index += 1
+                continue
+            if arg[:1] in "-+" and len(arg) > 1:
+                index += 1
+                for letter in arg[1:]:
+                    if letter == "c":
+                        command_mode = True
+                    elif letter == "s":
+                        stdin = True
+                    elif letter in "oO":
+                        index += 1  # each o/O takes the next word as its value
+                continue
+            break
+        operands = argv[index:]
+        if command_mode:
+            text = operands[0] if operands else ""
+        elif stdin or not operands:
+            return [], True
+        elif os.path.isfile(os.path.join(cwd or os.getcwd(), operands[0])):
+            return [argv], False
+        else:
+            return [], True
+    elif re.match(r"(?:sh|bash|zsh|dash|ksh)[<>]", name):
+        return [], True  # bash<<<'...': a redirect glued to the shell name
+    if text is not None:
+        if depth >= 2:
+            return [], True
+        segments = _shell_segments(text)
+        if segments is None:
+            return [], True
+        expanded: list[list[str]] = []
+        for segment in segments:
+            inner, unresolvable = _expand_command(segment, depth + 1, cwd)
+            expanded += inner
+            if unresolvable:
+                return expanded, True
+        return expanded, False
+    runner = name in ("xargs", "parallel") or (
+        name == "find" and any(a in ("-exec", "-execdir", "-ok", "-okdir") for a in argv))
+    if runner:
+        rest = " ".join(argv[1:])
+        return [argv], bool(re.search(r"\b(git|gh)\b", rest, re.IGNORECASE) and _MERGE_WORDS_RE.search(rest))
+    return [argv], False
+
+
+# #260: options that take the next word as their value, for finding the
+# command words of gh and git past any flags placed before them.
+_GH_VALUED = {"-R", "--repo", "--hostname", "-X", "--method", "-H", "--header", "-f", "--raw-field",
+              "-F", "--field", "-q", "--jq", "-t", "--template", "--input", "-p", "--preview", "--cache",
+              "-b", "--body", "--body-file", "--subject", "-A", "--author-email", "--match-head-commit"}
+# git 2.55's value-taking global options, plus --super-prefix from git < 2.45.
+_GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source",
+               "--shallow-file", "--super-prefix"}
+
+
+def _gh_words(args: list[str]) -> list[str]:
+    """The positional words of a gh call (its command path first), skipping
+    flags and the values of value-taking flags wherever they appear."""
+    words, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            words += args[index + 1:]
+            break
+        if arg.startswith("-") and len(arg) > 1:
+            index += 2 if arg in _GH_VALUED else 1
+            continue
+        words.append(arg)
+        index += 1
+    return words
+
+
+def _git_subcommand_index(args: list[str]) -> int:
+    """Index in args of git's subcommand, past global options and their values."""
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        index += 2 if args[index] in _GIT_VALUED else 1
+    return index
+
+
+def _repo_slug(value: str) -> str | None:
+    """OWNER/REPO, lower-cased, from OWNER/REPO, HOST/OWNER/REPO or a git URL."""
+    value = re.sub(r"\.git/?$", "", value.strip().rstrip("/"))
+    parts = [p for p in re.split(r"[/:]", value) if p]
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else None
+
+
+def _origin_repo(cwd: str) -> str | None:
+    url = _git_out(cwd, "remote", "get-url", "origin")
+    return _repo_slug(url) if url else None
+
+
+def _gh_repo_flag(argv: list[str], assigned: str | None = None) -> str | None:
+    """The repository a gh call is pointed at by -R/--repo, a GH_REPO
+    assignment in the command, or GH_REPO in the environment; else None."""
+    for index, arg in enumerate(argv):
+        if arg in ("-R", "--repo") and index + 1 < len(argv):
+            return _repo_slug(argv[index + 1])
+        if arg.startswith(("--repo=", "-R=")):
+            return _repo_slug(arg.split("=", 1)[1])
+        if arg.startswith("-R") and len(arg) > 2:
+            return _repo_slug(arg[2:])
+    value = assigned or os.environ.get("GH_REPO")
+    if not value:
+        return None
+    if any(c in value for c in "$`") or _repo_slug(value) is None:
+        return "an unresolved GH_REPO value"  # fail closed: compared below, never equal to origin
+    return _repo_slug(value)
+
+
+def _merge_gate_reason(argv: list[str], cwd: str, gh_repo: str | None = None) -> str | None:
+    """Why this one command may not put a commit on the base branch, or None."""
+    if argv:
+        # /usr/bin/git is git; GIT is git on a case-insensitive filesystem (#256)
+        argv = [os.path.basename(argv[0]).lower(), *argv[1:]]
+    words = _gh_words(argv[1:]) if argv[:1] == ["gh"] else []
+    if words[:1] == ["api"] and any(re.search(r"/pulls/[^/]+/merge/?(?:[?#]|$)", a) for a in argv[1:]):
+        return ("!`gh api …/pulls/<n>/merge` merges without naming the reviewed head; use "
+                "`gh pr merge <n> --match-head-commit <sha>`")
+    if words[:2] == ["api", "graphql"]:
+        texts = list(argv[1:])
+        for index, arg in enumerate(argv[1:], 1):
+            if "$(" in arg or "`" in arg:
+                return "?the GraphQL document is built by command substitution"
+            path = None
+            if arg == "--input" and index + 1 < len(argv):
+                path = argv[index + 1]
+            elif arg.startswith("--input="):
+                path = arg.split("=", 1)[1]
+            elif "=@" in arg:
+                path = arg.split("=@", 1)[1]
+            if path is None:
+                continue
+            if path == "-":
+                return "?the GraphQL document comes from stdin"
+            try:
+                with open(os.path.join(cwd, path), encoding="utf-8", errors="replace") as handle:
+                    document = handle.read((1 << 20) + 1)
+            except OSError:
+                return f"?the GraphQL document {path!r} cannot be read"
+            if len(document) > 1 << 20:
+                return f"?the GraphQL document {path!r} is over 1 MB"
+            texts.append(document)
+        if any(_GRAPHQL_MERGE_RE.search(text) for text in texts):
+            return ("!a GraphQL merge mutation (`mergePullRequest`, `enablePullRequestAutoMerge`, "
+                    "`mergeBranch` or `enqueuePullRequest`) merges without naming the reviewed head; "
+                    "use `gh pr merge <n> --match-head-commit <sha>`")
+        return None
+    if words[:2] == ["pr", "merge"]:
+        target = _gh_repo_flag(argv, gh_repo)
+        if target is not None:
+            local = _origin_repo(cwd)
+            if local is None or target != local:
+                return (f"!`gh pr merge` targets another repository ({target}, not {local or 'an unknown origin'}), "
+                        "whose Critic ledger is not here; merge it from that repository's checkout")
+        head = None
+        for index, token in enumerate(argv):
+            if token == "--match-head-commit" and index + 1 < len(argv):
+                head = argv[index + 1]
+            elif token.startswith("--match-head-commit="):
+                head = token.split("=", 1)[1]
+        if not head:
+            return ("`gh pr merge` must name the reviewed head with --match-head-commit <sha>, so "
+                    "the PR cannot merge a commit the Critic never saw")
+        if not _critic_passed(cwd, head):
+            return (f"`gh pr merge` would merge {head}, but the Critic ledger has no PASS for it that the "
+                    "Critic's own transcript confirms")
+        return None
+    if not argv or argv[0] != "git":
+        return None
+    directory, index = cwd, 1
+    while index < len(argv) and argv[index].startswith("-"):
+        option = argv[index]
+        if option in _GIT_VALUED and index + 1 < len(argv):
+            if option == "-C":
+                directory = os.path.join(directory, argv[index + 1])
+            index += 2
+        else:
+            index += 1
+    if index >= len(argv) or argv[index].lower() not in ("merge", "push"):
+        return None
+    subcommand, args = argv[index].lower(), argv[index + 1:]
+    if not os.path.isdir(directory):
+        return None
+    bases = _base_branches(directory)
+    current = _git_out(directory, "symbolic-ref", "--quiet", "--short", "HEAD")
+
+    def check(source: str, what: str, base: str) -> str | None:
+        sha = _git_out(directory, "rev-parse", "--verify", "--quiet", f"{source}^{{commit}}")
+        if sha is None:
+            return f"{what} targets {base} but {source!r} does not resolve to a commit"
+        if not _critic_passed(directory, sha):
+            return (f"{what} would put {sha} on {base}, but the Critic ledger has no PASS for {sha} that "
+                    "the Critic's own transcript confirms")
+        return None
+
+    if subcommand == "merge":
+        if any(a in ("--abort", "--continue", "--quit", "--skip") for a in args) or current not in bases:
+            return None
+        valued = {"-m", "-s", "-X", "-F", "--file", "--strategy", "--strategy-option", "--into-name"}
+        refs, skip = [], False
+        for arg in args:
+            if skip:
+                skip = False
+            elif arg in valued:
+                skip = True
+            elif not arg.startswith("-"):
+                refs.append(arg)
+        for ref in refs:
+            if any(c in ref for c in "$`{}*?["):
+                return f"?`git merge {ref}` names its commit through an expansion"
+            reason = check(ref, f"`git merge {ref}` on {current}", current)
+            if reason:
+                return reason
+        return None
+
+    valued = {"--repo", "--receive-pack", "--exec", "-o", "--push-option"}
+    flags, positional, skip = [], [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in valued:
+            skip = True
+        elif arg.startswith("-"):
+            flags.append(arg)
+        else:
+            positional.append(arg)
+    if any(f in ("--dry-run", "-n") for f in flags):
+        return None
+    if any(f in ("--all", "--mirror", "--branches") for f in flags):
+        return f"!`git push {' '.join(flags)}` pushes every branch, including {', '.join(sorted(bases))}"
+    deleting = any(f in ("--delete", "-d") for f in flags)
+    refspecs = positional[1:]
+    if not refspecs and current in bases:
+        refspecs = [current]
+    for refspec in refspecs:
+        if any(c in refspec for c in "$`{}*?["):
+            return f"?`git push {refspec}` names its refspec through an expansion"
+        spec = refspec[1:] if refspec.startswith("+") else refspec
+        source, _, target = spec.partition(":") if ":" in spec else (spec, "", spec)
+        target = target[len("refs/heads/"):] if target.startswith("refs/heads/") else target
+        if target == "HEAD":
+            target = current or "HEAD"
+        if target not in bases:
+            continue
+        if deleting or not source:
+            return f"!`git push` would delete the base branch {target}"
+        reason = check(source, f"`git push {refspec}`", target)
+        if reason:
+            return reason
+    return None
+
+
+def _lenient_merge_capable(command: str) -> bool:
+    """For a command the scan cannot model: after a plain lex (quotes and
+    backslashes removed, backticks and $'...' taken as text), does any word
+    position -- inside a substitution too -- start a merge-capable call?
+    git ... merge|push, gh pr merge, or any gh api call. If even the plain
+    lex fails, any git/gh word counts (#259 Critic delta 6)."""
+    lexer = shlex.shlex(re.sub(r"\\\r?\n", " ", _decode_ansi(command)), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = [token.strip("`$()") for token in lexer]
+    except ValueError:
+        return bool(re.search(r"\b(git|gh)\b", command, re.IGNORECASE))
+    for index, token in enumerate(tokens):
+        name, rest = os.path.basename(token).lower(), tokens[index + 1:]
+        words = _gh_words(rest) if name == "gh" else []
+        if words[:2] == ["pr", "merge"] or words[:1] == ["api"]:
+            return True
+        if name == "git":
+            position = _git_subcommand_index(rest)
+            if position < len(rest) and rest[position].lower() in ("merge", "push"):
+                return True
+    return False
+
+
+def _merge_gate(payload: dict) -> str | None:
+    """#241: block a Bash command that would put an unreviewed commit on the
+    base branch, in every session. The Operator's GitHub UI is untouched."""
+    if os.environ.get(MERGE_GATE_ENV) == "off":
+        return None
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    cwd = _normalize_cwd(payload.get("cwd"))
+    if isinstance(command, str) and len(command) > MAX_COMMAND_CHARS:
+        return (f"MERGE GATE: this command is over {MAX_COMMAND_CHARS // 1024} KB, too long to check. "
+                "Put long content in a file and pass the file instead (e.g. -F <file>), and retry.\n")
+    # The trigger also reads the text with quotes and backslashes removed and
+    # case folded, so GIT, g\\it and gi't' wake the gate (#256).
+    flat = re.sub(r"[\"'\\]", "", _decode_ansi(command)) if isinstance(command, str) else ""
+    if not isinstance(command, str) or cwd is None or not (
+            _MERGE_WORDS_RE.search(command) or "graphql" in command
+            or _TRIGGER_RE.search(command) or _TRIGGER_RE.search(flat)):
+        return None
+    segments = _shell_segments(command)
+    if segments is None:
+        if not (_MERGE_WORDS_RE.search(command) or "graphql" in command or _lenient_merge_capable(command)):
+            return None  # a gh command that cannot merge or push (#259 Critic delta 5)
+        return ("MERGE GATE: this command mentions merge/push but has an unbalanced quote or uses "
+                "$'...'/$\"...\" quoting, backticks, =(...) or a heredoc it cannot close, so it cannot be checked. Use plain quotes "
+                "and $(...) (or pass a long message with -F <file>) and retry.\n")
+    commands: list[list[str]] = []
+    for argv in segments:
+        inner, unresolvable = _expand_command(argv, 0, cwd)
+        if unresolvable:
+            return ("MERGE GATE: this command runs a git/gh merge or push through xargs, parallel, "
+                    "find -exec, a shell reading stdin or a nested shell string, or runs a shell script "
+                    "the gate cannot find from the session directory, so it cannot be checked. Run "
+                    "the merge or push as a plain command (or the script by a path that exists from "
+                    "the session directory) and retry.\n")
+        commands += inner
+    if "$(" in command and any(
+            argv and os.path.basename(argv[0]).lower() == "gh" and _gh_words(argv[1:])[:2] == ["api", "graphql"]
+            for argv in commands):
+        # The lexer splits an unquoted $(...) out of the gh argv, so the
+        # per-argv check cannot see it: decide on the lexed command instead.
+        return ("MERGE GATE: this `gh api graphql` command uses command substitution, so its "
+                "GraphQL document cannot be checked. Pass the document inline or as a readable file, "
+                "or use `gh pr merge <n> --match-head-commit <sha>`.\n")
+    # A GH_REPO=… assignment anywhere in the command retargets its gh calls;
+    # _shell_segments drops assignments, so read it from the text (#263).
+    assigned = re.findall(r"\bGH_REPO=([^\s;&|()]+)", flat)
+    for argv in commands:
+        reason = _merge_gate_reason(argv, cwd, assigned[-1] if assigned else None)
+        if reason and reason.startswith("?"):
+            return (f"MERGE GATE: {reason[1:]}, so this command cannot be checked. Spell the branch, "
+                    "commit or GraphQL document out (inline, or as a readable file) instead of a "
+                    "variable, substitution or stdin, or use `gh pr merge <n> --match-head-commit "
+                    "<sha>`.\n")
+        if reason and reason.startswith("!"):
+            return (f"MERGE GATE: {reason[1:]}. Agents may not do this; the Operator can, in GitHub, "
+                    f"or set {MERGE_GATE_ENV}=off for a project that does not use the Critic.\n")
+        if reason:
+            return (
+                f"MERGE GATE: {reason}. Run a fresh agency-critic on that exact revision (its verdict "
+                "is recorded when it hands back), then retry. The Operator can still merge in the "
+                f"GitHub UI, or set {MERGE_GATE_ENV}=off for a project that does not use the Critic.\n"
+            )
+    return None
 
 
 def _subagent_brief(payload: dict) -> str | None:
@@ -782,6 +1694,512 @@ def _finish_gate(payload: dict, held: bool = False) -> int:
         + "; ".join(reasons)
         + '. Fix this and hand back again, or hand back with status "blocked" and a '
         f"summary saying why (block {denies + 1} of {FINISH_GATE_MAX_DENIES}).\n"
+    )
+    return 2
+
+
+def _repo_key(cwd: object) -> str | None:
+    """sha256(main repository root)[:20]: identical from the primary checkout
+    and every linked worktree, since they share one git common dir."""
+    path = _normalize_cwd(cwd)
+    if path is None or not os.path.isdir(path):
+        return None
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        probe = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=path, capture_output=True,
+                               text=True, timeout=GIT_PROBE_TIMEOUT_SECONDS, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if probe.returncode != 0 or not probe.stdout.strip():
+        return None
+    common = os.path.realpath(os.path.join(path, probe.stdout.strip()))
+    root = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    return hashlib.sha256(root.encode("utf-8")).hexdigest()[:20]
+
+
+def _critic_ledger_dir() -> str:
+    return os.environ.get(CRITIC_LEDGER_ENV) or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
+        "agency-workflow-kit", "critic-ledger",
+    )
+
+
+def _critic_ledger_path(cwd: object) -> str | None:
+    key = _repo_key(cwd)
+    if key is None:
+        return None
+    return os.path.join(_critic_ledger_dir(), f"{key}.jsonl")
+
+
+def _critic_rows(cwd: object) -> list[dict]:
+    """Every recorded Critic verdict for this repository; [] when unreadable.
+    A line that is not a JSON object is skipped, not fatal (#254)."""
+    path = _critic_ledger_path(cwd)
+    if path is None or not os.path.isfile(path):
+        return []
+    rows: list[dict] = []
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), encoding="utf-8",
+                       errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def _row_is_stale(row: dict, now: float) -> bool:
+    """True for a row whose `ts` is older than the retention window; a row
+    without a readable `ts` is kept."""
+    try:
+        recorded = calendar.timegm(time.strptime(str(row.get("ts")), "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return False
+    return now - recorded > CRITIC_LEDGER_RETENTION_DAYS * 86400
+
+
+def _ledger_dirs() -> list[str]:
+    """The configured ledger directory and the default one (protected too)."""
+    default = os.path.join(os.path.expanduser("~"), ".local", "state", "agency-workflow-kit", "critic-ledger")
+    return list(dict.fromkeys((_critic_ledger_dir(), default)))
+
+
+_LEDGER_GLOB_BUDGET = 64  # glob words expanded per command before failing closed (#256)
+_LEDGER_GLOB_SECONDS = 1.0  # and the time spent expanding them (#263)
+
+
+_LEDGER_COMPONENT_MAX = 1024  # a longer glob component fails closed instead of a slow fnmatch (#263)
+
+
+def _pattern_reaches(pattern: str, directories: list[str], deadline: float) -> bool | None:
+    """Whether a glob pattern can match a ledger directory or a path inside it,
+    compared component by component and case-insensitively, with no
+    filesystem access (#263). A ** component matches any number of
+    directories, as zsh and bash's globstar expand it. None when a component is
+    longer than _LEDGER_COMPONENT_MAX or the deadline passes."""
+    parts = [p for p in os.path.normpath(pattern).split(os.sep) if p]
+    if any(len(p) > _LEDGER_COMPONENT_MAX for p in parts):
+        return None
+    # Collapse runs of ** (equivalent) so a crafted token cannot blow up the
+    # search; the search itself is an iterative walk over (part, target)
+    # states, never recursion (#263 Critic round 3 B1).
+    parts = [p for i, p in enumerate(parts) if not (p == "**" and i and parts[i - 1] == "**")]
+
+    def reaches(target: list[str]) -> bool:
+        stack, seen = [(0, 0)], set()
+        while stack:
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            pi, ti = stack.pop()
+            if (pi, ti) in seen:
+                continue
+            seen.add((pi, ti))
+            if ti == len(target):
+                return True  # the ledger itself; later parts name paths inside it
+            if pi == len(parts):
+                continue
+            if parts[pi] == "**":
+                stack += [(pi + 1, ti), (pi, ti + 1)]
+            elif fnmatch.fnmatchcase(target[ti].casefold(), parts[pi].casefold()):
+                stack.append((pi + 1, ti + 1))
+        return False
+
+    try:
+        for directory in directories:
+            for form in {os.path.abspath(directory), os.path.realpath(directory)}:
+                if reaches([p for p in form.split(os.sep) if p]):
+                    return True
+    except TimeoutError:
+        return None
+    return False
+
+
+def _bounded_glob(pattern: str, deadline: float, limit: int = 200) -> list[str] | None:
+    """Expand a glob pattern like the shell, one directory level at a time,
+    checking the deadline on every directory entry, so a pattern that matches
+    nothing cannot run unbounded either. A `**` component spans zero or more
+    directory levels, as zsh and bash's globstar expand it; symlinked
+    directories are followed only on the first level below it (#264). None
+    when the deadline passes (#263)."""
+    parts = pattern.split(os.sep)
+    current = [os.sep if pattern.startswith(os.sep) else ""]
+    for index, part in enumerate(parts):
+        if not part:
+            continue
+        last = index == len(parts) - 1 or not any(parts[index + 1:])
+        if not any(c in part for c in "*?["):
+            current = [os.path.join(base, part) for base in current]
+            continue
+        matched: list[str] = []
+        if part == "**":
+            for base in current:
+                if time.monotonic() > deadline:
+                    return None
+                matched.append(base)  # zero levels
+                frontier = [(base, 0)]
+                while frontier:
+                    if time.monotonic() > deadline:
+                        return None
+                    directory, depth = frontier.pop()
+                    try:
+                        entries = os.scandir(directory or ".")
+                    except (OSError, ValueError):
+                        continue
+                    with entries:
+                        for entry in entries:
+                            if time.monotonic() > deadline:
+                                return None
+                            if entry.name.startswith("."):
+                                continue
+                            try:
+                                is_dir, is_link = entry.is_dir(), entry.is_symlink()
+                            except (OSError, ValueError):
+                                continue  # a symlink loop or vanished entry is no directory
+                            if not (is_dir or last):
+                                continue
+                            path = os.path.join(directory, entry.name)
+                            matched.append(path)
+                            if is_dir and not (is_link and depth > 0):
+                                frontier.append((path, depth + 1))
+            current = matched
+            continue
+        for base in current:
+            if time.monotonic() > deadline:
+                return None
+            try:
+                entries = os.scandir(base or ".")
+            except (OSError, ValueError):
+                continue  # unreadable, NUL or unencodable: nothing the shell could expand
+            with entries:
+                for entry in entries:
+                    if time.monotonic() > deadline:
+                        return None
+                    if entry.name.startswith(".") and not part.startswith("."):
+                        continue
+                    if fnmatch.fnmatchcase(entry.name, part.replace("**", "*")):
+                        try:
+                            keep = last or entry.is_dir()
+                        except (OSError, ValueError):
+                            keep = False  # a symlink loop or vanished entry is no directory
+                        if keep:
+                            matched.append(os.path.join(base, entry.name))
+                    if last and len(matched) >= limit:
+                        return matched
+        current = matched
+    return current
+
+
+_VAR_RUN_RE = re.compile(r"\$\{[^}]*\}|\$\w+")  # a $NAME or ${…} run, for the ledger guard (#264)
+_ASSIGNMENT_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
+_SHELL_OPERATOR_CHARS = set(";&|()<>")
+
+
+def _expand_known(text: str, env: dict) -> str:
+    """$NAME and ${NAME} replaced from `env`; anything else left as written."""
+    def value(match: re.Match) -> str:
+        run = match.group(0)
+        name = run[2:-1] if run.startswith("${") else run[1:]
+        return env[name] if name in env else run
+    return _VAR_RUN_RE.sub(value, text)
+
+
+def _unresolved_reaches(token: str, cwd: str, dirs: list[str], distinctive: set[str],
+                        deadline: float) -> bool | None:
+    """#264 B3: a token that still holds a variable after expansion, as a
+    pattern: `**` for a component that is only a variable, `*` for a variable
+    run inside one. It reaches the ledger when the pattern can match a ledger
+    path and a component with literal text matches a distinctive ledger
+    component, so `$f` or `$OUT/` alone never does. A token that starts with a
+    variable may be absolute, so it is anchored at the root, not the cwd."""
+    path = os.sep + token if token.startswith("$") else (
+        token if os.path.isabs(token) else os.path.join(cwd or os.getcwd(), token))
+    parts = ["**" if _VAR_RUN_RE.fullmatch(p) else _VAR_RUN_RE.sub("*", p) for p in path.split(os.sep)]
+    reach = _pattern_reaches(os.sep.join(parts), dirs, deadline)
+    if not reach:
+        return reach
+    literal = [p.casefold() for p in parts if p.strip("*?")]
+    return any(fnmatch.fnmatchcase(name, p) for p in literal for name in distinctive)
+
+
+def _physical_prefix(path: str) -> str:
+    """`path` with its glob-free leading directories resolved physically
+    (symlinks and `..` as the shell resolves them, #264 B2)."""
+    parts = path.split(os.sep)
+    cut = next((i for i, p in enumerate(parts) if any(c in p for c in "*?[")), len(parts))
+    prefix = os.sep.join(parts[:cut]) or os.sep
+    try:
+        return os.path.join(os.path.realpath(prefix), *parts[cut:])
+    except (OSError, ValueError):
+        return path
+
+
+def _names_ledger(command: str, cwd: str) -> str:
+    """How a Bash command names a Critic ledger directory: "named" when it does,
+    however it is spelled -- by name after \\x/octal escapes are decoded, quotes,
+    backslashes, braces and commas are removed and case is folded, or by a path
+    (with ~, $VAR, globs, .. or symlinks) that resolves into it; "budget" when it
+    has more glob words than the gate expands; "" otherwise. Variables are
+    expanded from the hook environment plus the command's own literal
+    assignments, and a link made by `ln` earlier in the command is followed
+    (#264)."""
+    dirs = _ledger_dirs()
+    decoded = _decode_ansi(command)
+    names = {"critic-ledger", CRITIC_LEDGER_ENV.casefold()}
+    for directory in dirs:
+        names |= {directory.casefold(), os.path.realpath(directory).casefold()}
+    # The name also counts with every $NAME/${…} run dropped, as an unset
+    # variable expands to nothing: critic-${NOPE}ledger (#264 B3).
+    for text in (decoded, _VAR_RUN_RE.sub("", decoded)):
+        if any(name in re.sub(r"[\"'\\{},]", "", text).casefold() for name in names):
+            return "named"
+    existing = [d for d in dirs if os.path.isdir(d)]
+    if not existing and "$" not in decoded:
+        return ""
+    distinctive = {"critic-ledger", "agency-workflow-kit"} | {os.path.basename(d).casefold() for d in dirs}
+    flat = re.sub(r"[\"'\\{},]", "", decoded).casefold()
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = flat.split()
+    env, links = dict(os.environ), {}
+    globs, deadline = 0, time.monotonic() + _LEDGER_GLOB_SECONDS
+    for index, token in enumerate(tokens):
+        assignment = _ASSIGNMENT_TOKEN_RE.fullmatch(token)
+        if assignment:
+            name, value = assignment.groups()
+            if "$(" in value or "`" in value:
+                env.pop(name, None)  # computed at run time: leave it unresolved
+            else:
+                env[name] = _expand_known(os.path.expanduser(value), env)
+            token = value  # the value is a path too: dd of=…, X=… cmd
+        if os.path.basename(token) == "ln":
+            operands = []
+            for word in tokens[index + 1:]:
+                if word and set(word) <= _SHELL_OPERATOR_CHARS:
+                    break
+                if not word.startswith("-"):
+                    operands.append(os.path.expanduser(_expand_known(word, env)))
+            if len(operands) >= 2:
+                *targets, link = operands
+                link = link if os.path.isabs(link) else os.path.join(cwd or os.getcwd(), link)
+                for target in targets:
+                    for name in {link.rstrip(os.sep) or os.sep, os.path.join(link, os.path.basename(target))}:
+                        links[name.replace(os.sep + "." + os.sep, os.sep)] = (
+                            target if os.path.isabs(target) else os.path.join(os.path.dirname(name), target))
+        if not any(c in token for c in "/~*?[$") and not token.startswith("."):
+            continue
+        expanded = os.path.expanduser(_expand_known(token, env))
+        if "$" in token and any(name in expanded.casefold() for name in names):
+            return "named"
+        if _VAR_RUN_RE.search(expanded):
+            reach = _unresolved_reaches(expanded, cwd, dirs, distinctive, deadline)
+            if reach is None:
+                return "budget"
+            if reach:
+                return "named"
+        if not existing:
+            continue
+        path = expanded if os.path.isabs(expanded) else os.path.join(cwd or os.getcwd(), expanded)
+        is_glob = any(c in path for c in "*?[")
+        globs += is_glob
+        if globs > _LEDGER_GLOB_BUDGET:
+            return "budget"
+        if len(path) > 64 * _LEDGER_COMPONENT_MAX:
+            return "budget"
+        forms = [path]
+        plain = path.replace(os.sep + "." + os.sep, os.sep)
+        for link, target in links.items():
+            if plain == link or plain.startswith(link + os.sep):
+                forms.append(target + plain[len(link):])
+        for form in forms:
+            how = _path_reaches_ledger(form, is_glob, existing, deadline)
+            if how:
+                return how
+    return ""
+
+
+def _path_reaches_ledger(path: str, is_glob: bool, existing: list[str], deadline: float) -> str:
+    """The filesystem half of _names_ledger for one absolute path: "named",
+    "budget" or ""."""
+    if is_glob:
+        # The lexical match first, then the same pattern with its glob-free
+        # prefix resolved physically, so a symlink there is seen (#264 B2).
+        for form in dict.fromkeys((path, _physical_prefix(path))):
+            reach = _pattern_reaches(form, existing, deadline)
+            if reach is None:
+                return "budget"
+            if reach:
+                return "named"
+        candidates = _bounded_glob(path, deadline)
+        if candidates is None:
+            return "budget"
+    else:
+        candidates = [path]
+    for candidate in candidates or [path]:
+        probe = candidate
+        while True:
+            if time.monotonic() > deadline:
+                return "budget"
+            try:
+                hit = os.path.exists(probe) and any(os.path.samefile(probe, d) for d in existing)
+            except (OSError, ValueError):
+                hit = False
+            if hit:
+                return "named"
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+    return ""
+
+
+def _ledger_guard(payload: dict) -> str | None:
+    """#254: only the gate writes the Critic ledger. A Bash command from any
+    agent or the main session that names a ledger directory (_names_ledger)
+    is denied unless it is a provable read (the read-only allowlist)."""
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        return None
+    if len(command) > MAX_COMMAND_CHARS:
+        return (f"CRITIC LEDGER: this command is over {MAX_COMMAND_CHARS // 1024} KB, too long to check "
+                "that it does not write the Critic ledger. Put long content in a file and pass the file "
+                "instead, and retry.\n")
+    cwd = str(payload.get("cwd") or "")
+    how = _names_ledger(command, cwd)
+    if not how or _director_read_only(command, cwd):
+        return None
+    if how == "budget":
+        return (f"CRITIC LEDGER: this command has more than {_LEDGER_GLOB_BUDGET} glob words, or globs "
+                f"that take over {_LEDGER_GLOB_SECONDS:g} s to expand, so the gate cannot check that none "
+                "of them reaches the Critic ledger. Use narrower patterns or split the command, and "
+                "retry.\n")
+    return ("CRITIC LEDGER: this command names the Critic ledger directory "
+            f"({_critic_ledger_dir()}). Only the gate writes it, from a Critic handback; a forged or "
+            "deleted row would mislead the merge gate and the round cap. Inspect it with the "
+            "Read tool (or plain cat/head/tail/ls); search for the name with the Grep tool, and "
+            "put a commit message that mentions it in a file (git commit -F <file>).\n")
+
+
+def _critic_problems(result: dict | None, work_id: str | None,
+                     criterion_ids: list[str]) -> list[str]:
+    """Every way this handback misses the Critic verdict contract, in rule order."""
+    if result is None:
+        return ["the handback must contain the Critic verdict JSON object "
+                "(as the whole message or its last ```json block; roles/critic.md)"]
+    problems: list[str] = []
+    verdict = result.get("verdict")
+    if verdict not in CRITIC_VERDICTS:
+        problems.append(f"verdict {verdict!r} must be exactly one of {list(CRITIC_VERDICTS)}")
+    revision = result.get("reviewed_revision") or result.get("verified_revision")
+    if not (isinstance(revision, str) and _REVISION_RE.fullmatch(revision.strip())):
+        problems.append("reviewed_revision must be the git revision (SHA) that was reviewed")
+    found = result.get("work_id")
+    if not (isinstance(found, str) and found.strip()):
+        problems.append("work_id is missing")
+    elif work_id is not None and found != work_id:
+        problems.append(f"work_id {found!r} is not this work order {work_id!r}")
+    results = result.get("acceptance_results")
+    if not (isinstance(results, list) and results):
+        problems.append("acceptance_results must list one result per acceptance criterion")
+        return problems
+    seen: set = set()
+    outcomes: list = []
+    for entry in results:
+        if not isinstance(entry, dict):
+            problems.append(f"acceptance result {entry!r} is not an object")
+            continue
+        cid = entry.get("id") if isinstance(entry.get("id"), str) else None
+        label = (cid or entry.get("criterion") or "?") if isinstance(entry.get("criterion", ""), str) else "?"
+        if criterion_ids:
+            if cid not in criterion_ids:
+                problems.append(f"acceptance result {label!r} names no criterion in the brief")
+                continue
+            if cid in seen:
+                problems.append(f"criterion {cid} has more than one acceptance result")
+                continue
+            seen.add(cid)
+        elif not (cid or (isinstance(entry.get("criterion"), str) and entry["criterion"].strip())):
+            problems.append("an acceptance result names no criterion (id or criterion)")
+        outcome = entry.get("result")
+        outcomes.append(outcome)
+        if outcome not in CRITIC_RESULTS:
+            problems.append(f"criterion {label} result {outcome!r} must be one of {list(CRITIC_RESULTS)}")
+        evidence = entry.get("evidence")
+        if not (isinstance(evidence, list) and evidence
+                and all(isinstance(e, str) and e.strip() for e in evidence)):
+            problems.append(f"criterion {label} has no evidence list")
+    missing = [cid for cid in criterion_ids if cid not in seen]
+    if missing:
+        problems.append(f"no acceptance result for criteria {missing}")
+    if verdict == "PASS" and any(o != "pass" for o in outcomes):
+        problems.append("PASS needs every criterion to pass; report FAIL or BLOCKED_INCONCLUSIVE")
+    return problems
+
+
+def _critic_gate(payload: dict, held: bool = False) -> int:
+    """#243: hold an agency-critic handback that misses the verdict contract;
+    ledger every valid verdict. Same mode and loop guard as the finish gate."""
+    mode = os.environ.get(FINISH_GATE_ENV)
+    if mode == "off":
+        return 0
+    if mode != "enforce":
+        mode = "shadow"
+    if payload.get("agent_type") != CRITIC_AGENT:
+        return 0
+    brief = _strip_fenced_blocks(_subagent_brief(payload) or "", keep_unclosed=True)
+    markers = set(WORK_ORDER_ID_LINE.findall(brief))
+    work_id = markers.pop() if len(markers) == 1 else None
+    criterion_ids = list(dict.fromkeys(_CRITERION_ID_RE.findall(brief))) if work_id else []
+    tool_input = payload.get("tool_input")
+    message = tool_input.get("message") if isinstance(tool_input, dict) else None
+    result = _specialist_result(message)
+    reasons = _critic_problems(result, work_id, criterion_ids)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if not reasons:
+        if not held:
+            ledger = _critic_ledger_path(payload.get("cwd"))
+            if ledger is not None:
+                revision = (result.get("reviewed_revision") or result.get("verified_revision")).strip().lower()
+                _append_ledger(ledger, {
+                    "ts": stamp, "session_id": payload.get("session_id"),
+                    "agent_id": payload.get("agent_id"), "work_id": result.get("work_id"),
+                    # #255: True only when the brief's studio-work-order-id
+                    # marker matched; an unmarked Critic declared its own id.
+                    "marked": work_id is not None,
+                    "verdict": result.get("verdict"), "revision": revision,
+                    # #264: where the merge gate finds this Critic's transcript.
+                    "transcript": payload.get("transcript_path"),
+                })
+        return 0
+    finish_ledger = _ledger_path(payload.get("session_id"))
+    record = {"ts": stamp, "session_id": payload.get("session_id"), "agent_id": payload.get("agent_id"),
+              "agent_type": CRITIC_AGENT, "work_id": work_id, "mode": mode, "reasons": reasons}
+    if mode == "shadow":
+        _append_ledger(finish_ledger, {**record, "decision": "would_deny"})
+        return 0
+    denies = _prior_denies(finish_ledger, payload.get("agent_id"))
+    if denies >= FINISH_GATE_MAX_DENIES:
+        _append_ledger(finish_ledger, {**record, "decision": "held" if held else "loop_guard_release"})
+        _OPERATOR_NOTICES.append(
+            f"CRITIC GATE gave up after {FINISH_GATE_MAX_DENIES} denies and let agency-critic hand back "
+            f"without a contract verdict ({'; '.join(reasons)}). Its review was not recorded; "
+            "treat it as BLOCKED_INCONCLUSIVE."
+        )
+        return 0
+    _append_ledger(finish_ledger, {**record, "decision": "deny"})
+    sys.stderr.write(
+        "CRITIC GATE: agency-critic cannot hand back yet: " + "; ".join(reasons)
+        + ". Return the critic-verdict JSON (work_id, reviewed_revision, verdict, acceptance_results "
+        f"with evidence per criterion, evidence) and hand back again (block {denies + 1} of "
+        f"{FINISH_GATE_MAX_DENIES}).\n"
     )
     return 2
 
@@ -1141,7 +2559,7 @@ def _dispatch() -> int:
     if payload.get("hook_event_name") in STOP_EVENTS:
         return _check_stop(payload)
     if payload.get("tool_name") == AGENT_TOOL:
-        reason = _agent_model_override(payload)
+        reason = _agent_model_override(payload) or _critic_round_cap(payload)
         if reason is None:
             return 0
         sys.stderr.write(reason)
@@ -1152,13 +2570,30 @@ def _dispatch() -> int:
         # `held`, never `allow`.
         lessons = _run_gate(_check_resolver_lesson, payload)
         finish = _run_gate(_finish_gate, payload, held=lessons == 2)
-        if 2 in (lessons, finish):
+        critic = _run_gate(_critic_gate, payload, held=2 in (lessons, finish))
+        if 2 in (lessons, finish, critic):
             # A gate that gave up let nothing through: the other gate held the call.
             _OPERATOR_NOTICES.clear()
             return 2
         return 0
     if payload.get("tool_name") != GATED_TOOL:
         return 0
+    try:
+        merge_block = _ledger_guard(payload) or _merge_gate(payload)
+    except Exception as error:  # noqa: BLE001 - a merge-gate bug must not skip the isolation gate
+        if os.environ.get(MERGE_GATE_ENV) != "off":
+            # A guard that cannot judge a command denies it, so a crash is never a
+            # bypass, however the command is spelled (#263 Critic round 4 B1-a).
+            merge_block = (f"MERGE GATE: the ledger guard or merge gate failed on this command "
+                           f"({type(error).__name__}: {error}), so it is blocked. Simplify the command "
+                           f"and retry; the Operator can set {MERGE_GATE_ENV}=off to let commands run when the gates fail.\n")
+        else:
+            sys.stderr.write(f"GATE ERROR: the ledger guard or merge gate failed and allowed this command: "
+                             f"{type(error).__name__}: {error}\n")
+            merge_block = None
+    if merge_block:
+        sys.stderr.write(merge_block)
+        return 2
 
     agent_type = payload.get("agent_type")
     is_write_class = agent_type in WRITE_CLASS_AGENTS
@@ -1197,6 +2632,8 @@ def _dispatch() -> int:
         return 0
 
     command = _extract_bash_command(payload)
+    if is_director and _director_read_only(command, cwd):
+        return 0
     retarget = _command_retargets_scm(command, cwd)
     if retarget is not None:
         who = agent_type if is_write_class else GATED_AGENT

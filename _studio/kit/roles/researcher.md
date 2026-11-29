@@ -2,7 +2,7 @@
 
 - Runtime identity: `agency-researcher`
 - Execution: delegated foreground subagent
-- Model: `claude-sonnet-5`
+- Model: `claude-sonnet-5-5`
 - Effort: medium
 - Delegation: none
 - Mutation posture: read-only by default
