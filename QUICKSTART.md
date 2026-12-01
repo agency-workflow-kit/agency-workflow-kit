@@ -1,6 +1,6 @@
 # Quick Start
 
-This guide is for Agency Workflow Kit `1.4.0-rc.1`, a public beta. In the commands below, `<project>` is the absolute path of the project you want to activate.
+This guide is for Agency Workflow Kit `1.4.0-rc.2`, a public beta. In the commands below, `<project>` is the absolute path of the project you want to activate.
 
 ## 1. Requirements
 
@@ -16,7 +16,7 @@ This guide is for Agency Workflow Kit `1.4.0-rc.1`, a public beta. In the comman
 **As a Claude Code plugin (simplest).** Install once per machine, pinned to the release tag. The first command adds the Kit's marketplace at that tag, the second installs the plugin from it:
 
 ```bash
-claude plugin marketplace add agency-workflow-kit/agency-workflow-kit#v1.4.0-rc.1
+claude plugin marketplace add agency-workflow-kit/agency-workflow-kit#v1.4.0-rc.2
 claude plugin install agency-workflow-kit@agency-workflow-kit
 ```
 
@@ -33,8 +33,8 @@ To remove the Kit from a project, ask for it in that project: `/agency-workflow-
 ```bash
 git clone https://github.com/agency-workflow-kit/agency-workflow-kit.git
 cd agency-workflow-kit
-git worktree add ../awk-1.4.0-rc.1 v1.4.0-rc.1
-cd ../awk-1.4.0-rc.1
+git worktree add ../awk-1.4.0-rc.2 v1.4.0-rc.2
+cd ../awk-1.4.0-rc.2
 ```
 
 ## 3. What the Kit writes
@@ -99,6 +99,7 @@ The session is the Front Door. It does a clear task directly. To delegate, it wr
 GitHub Actions minutes are spent only after local evidence is green. In an activated project every push goes through `.claude/runtime/studio_ci_budget.py`; the Kit's entry rule tells the session how:
 
 - `--local-checks` runs lint, typecheck, test and build: `_studio/project.json` `commands`, or package.json scripts where a command is not set.
+- Optional: set `STUDIO_FINISH_CHECKS=on` in `.claude/settings.local.json` `"env"` and the finish gate also runs these checks, with the commands of the commit the branch started from (its merge-base with the base branch), before a coder or resolver can hand work back. Leave it off in a project with no check commands.
 - `--ship --base main --title <title> --body-file <file>` refuses uncommitted changes, empty commits and an already-pushed HEAD, reruns the checks, pushes once and opens the pull request as a draft.
 - `--ready --evidence <ship output>` marks it ready only for passing evidence of the pushed HEAD.
 - `--classify-checks` reads `gh pr checks`, waiting up to `--wait-seconds` (default 300) for the required checks to appear. A required check that never started, or failed with no run behind it (billing, spending limit, quota, no runner), is an `infrastructure_block`: the session stops pushing and reports it at the gate with the local evidence.
@@ -149,7 +150,15 @@ Each project: the same three commands, with `--target <project>/.claude --projec
 
 ## 9. Uninstall
 
-Per project:
+To turn the Kit off in one project without removing it:
+
+```bash
+python3 studio_activation.py --project <project> --deactivate
+```
+
+This writes only `.claude/settings.local.json`: `STUDIO_KIT=off`, which every Kit gate checks first, an exclude for the Front Door rule, and deny rules that hide the Kit agents and skills there. No file is deleted; what was added is recorded in `.claude/.studio-deactivation.json`. The `.env` deny rules and the attribution policy stay on. Start a new session to pick it up. `--reactivate` restores your `settings.local.json` exactly, keeping any edits you made in between. The project's gate script must be from a Kit version that has the check.
+
+To remove the Kit, per project:
 
 ```bash
 python3 studio_activation.py --project <project> --uninstall

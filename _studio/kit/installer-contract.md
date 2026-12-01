@@ -15,7 +15,7 @@ Installer implementation must separate:
 
 Inspect and plan are read-only.
 
-Supported uninstall is `studio_activation.py --project <project> --uninstall` (`uninstall_project()`), a thin project-scope wrapper over `StudioInstaller.uninstall()`; see `docs/release/install-update-recovery.md` for the retained/removed contract. The user-global catalog is never uninstalled automatically.
+Supported uninstall is `studio_activation.py --project <project> --uninstall` (`uninstall_project()`), a thin project-scope wrapper over `StudioInstaller.uninstall()`; see `docs/release/install-update-recovery.md` for the retained/removed contract. The user-global catalog is never uninstalled automatically. Supported deactivation is `studio_activation.py --project <project> --deactivate` (`deactivate_project()`, undone by `--reactivate`): it writes only Claude Code-native keys to the Operator's `.claude/settings.local.json` (`STUDIO_KIT=off`, a `claudeMdExcludes` glob, `Agent()`/`Skill()` deny rules) and records what it added in `.claude/.studio-deactivation.json`, never the journal or a managed file.
 
 Current implementation covers deterministic rendered-asset planning, collision-safe apply, atomic file replacement, SHA-256 ownership journaling, idempotent reruns, stale-plan rejection, byte-exact pre-write backups, crash/interruption rollback, hash-bound verification, and conservative uninstall. It does not yet claim the complete lifecycle above.
 

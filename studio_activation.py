@@ -914,6 +914,22 @@ def uninstall_project(project_root: Path) -> dict:
         raise InstallError("uninstall refused: the home directory is not a project root")
     claude_dir = project_root / ".claude"
     installed = (claude_dir / StudioInstaller.JOURNAL).is_file() or (claude_dir / StudioInstaller.TRANSACTION).is_file()
+    cleanup = {"state": "NOT_DEACTIVATED"}
+    if (claude_dir / DEACTIVATION_RECORD).is_file():
+        # A deactivated project: undo its settings.local.json entries first, while
+        # the journal still marks it installed, so no Kit deny rule outlives the Kit.
+        # An unreadable file never blocks removing the Kit: it is reported, and the
+        # Kit's own record goes either way.
+        try:
+            reactivate_project(project_root)
+            cleanup = {"state": "OK"}
+        except (InstallError, OSError) as exc:
+            try:
+                (claude_dir / DEACTIVATION_RECORD).unlink(missing_ok=True)
+            except OSError:
+                pass  # reported below either way; it must not block the uninstall
+            cleanup = {"state": "ERROR", "error": str(exc),
+                       "left_in": str(claude_dir / LOCAL_SETTINGS)}
     if installed:
         with tempfile.TemporaryDirectory() as empty_render:
             # StudioInstaller requires a rendered dir; uninstall() never reads it.
@@ -937,7 +953,228 @@ def uninstall_project(project_root: Path) -> dict:
         },
         "git_exclude": remove_git_excluded(project_root),
         "global_catalog": "untouched",
+        "deactivation_cleanup": cleanup,
     }
+
+
+# Per-project deactivate/reactivate: the Kit stays installed but goes inert.
+# Claude Code merges hook entries and permission lists across settings files,
+# so no settings file can remove a Kit hook; the one switch is this env flag,
+# which the gate script checks before anything else. Everything deactivation
+# writes to settings is a Claude Code-native key in the Operator's
+# settings.local.json; what it added is recorded next to the install journal,
+# so reactivation undoes exactly that and never re-derives it.
+KIT_SWITCH_ENV = "STUDIO_KIT"
+# A glob, not a resolved path: it matches however the project path is spelled
+# (symlinks, a renamed folder, sessions under .claude/worktrees/).
+FRONT_DOOR_EXCLUDE = "**/.claude/rules/agency-workflow-kit.md"
+LOCAL_SETTINGS = "settings.local.json"
+DEACTIVATION_RECORD = ".studio-deactivation.json"
+
+
+def kit_switch_state(project_root: Path) -> dict:
+    """The effective STUDIO_KIT value after Claude Code's settings precedence
+    (settings.local.json over settings.json). Only the exact value `off`
+    turns the Kit off, matching the gate's own reading."""
+    claude_dir = Path(project_root) / ".claude"
+    for name in (LOCAL_SETTINGS, "settings.json"):
+        try:
+            env = json.loads((claude_dir / name).read_text(encoding="utf-8")).get("env")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(env, dict) and KIT_SWITCH_ENV in env:
+            return {"switch": "off" if env[KIT_SWITCH_ENV] == "off" else "on", "source": name}
+    return {"switch": "on", "source": None}
+
+
+def _catalog_deny(claude_dir: Path) -> list[str]:
+    """Deny rules hiding the user-scope catalog, read from the project's
+    installed runtime manifest so they match the Kit version it runs."""
+    try:
+        manifest = json.loads((claude_dir / RUNTIME_MANIFEST_RELATIVE).read_text(encoding="utf-8"))
+        catalog = manifest["catalog"]
+        skills = catalog["core_generated_skills"] + catalog["wordpress_etch_profile_generated_skills"]
+        return [f"Agent({agent['name']})" for agent in manifest["agents"]] + [f"Skill({name})" for name in skills]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise InstallError(f"cannot read the installed Kit manifest ({exc}); re-run activation to repair it") from exc
+
+
+def _read_local_settings(path: Path) -> tuple[dict | None, str | None]:
+    if not path.is_file():
+        return None, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallError(f"cannot read {path} ({exc}); fix its permissions or encoding, then retry") from exc
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise InstallError(f"{path} is not valid JSON ({exc}); fix it, then retry") from exc
+    if not isinstance(data, dict):
+        raise InstallError(f"{path} is not a JSON object; fix it, then retry")
+    for parent, key, kind in ((data, "env", dict), (data, "claudeMdExcludes", list), (data, "permissions", dict),
+                              (data.get("permissions"), "deny", list)):
+        if isinstance(parent, dict) and key in parent and not isinstance(parent[key], kind):
+            raise InstallError(f"{path}: `{key}` is not a JSON {'object' if kind is dict else 'array'}; "
+                               "fix it, then retry")
+    return data, text
+
+
+def _settings_text(data: dict, original: str | None) -> str:
+    # Claude Code's own format (two-space indent); keep the file's trailing newline choice.
+    ending = "\n" if original is None or original.endswith("\n") else ""
+    return json.dumps(data, indent=2, ensure_ascii=False) + ending
+
+
+def _read_record(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        # A record from before `restorable` existed: take the safe, entry-by-entry path.
+        record.setdefault("restorable", False)
+        added = record["added"]
+        valid = (isinstance(record["local_settings_before"], (str, type(None)))
+                 and isinstance(record["local_settings_after"], (str, type(None)))
+                 and isinstance(record["restorable"], bool)
+                 and isinstance(record["created"], list) and isinstance(added["switch"], bool)
+                 and isinstance(added["excludes"], list) and isinstance(added["deny"], list))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        valid = False
+    if not valid:
+        raise InstallError(f"{path} is unreadable; delete it to let --reactivate remove only the {KIT_SWITCH_ENV} "
+                           "switch, then remove any other Kit entries from settings.local.json by hand")
+    return record
+
+
+def _switch_target(project_root: Path) -> Path | None:
+    project_root = Path(project_root)
+    if project_root.resolve() == Path.home().resolve():
+        raise InstallError("refused: the home directory is not a project root")
+    claude_dir = project_root / ".claude"
+    return claude_dir if (claude_dir / StudioInstaller.JOURNAL).is_file() else None
+
+
+def deactivate_project(project_root: Path) -> dict:
+    """Turn the Kit off for one project without uninstalling it.
+
+    Adds to .claude/settings.local.json: env STUDIO_KIT=off (every Kit gate
+    exits first thing), a claudeMdExcludes glob for the Front Door rule, and
+    Agent()/Skill() deny rules hiding the user-scope catalog in this project.
+    Records the file's original bytes and exactly what it added (an entry the
+    Operator already had is not "added") in .claude/.studio-deactivation.json.
+    Deletes no file; the journal, settings.json and the user-global catalog
+    are untouched, so the .env deny rules and attribution policy stay on.
+    Idempotent. A malformed or wrong-typed settings.local.json is refused,
+    never rewritten.
+    """
+    claude_dir = _switch_target(project_root)
+    if claude_dir is None:
+        return {"state": "NOT_INSTALLED", "changed": False}
+    deny = _catalog_deny(claude_dir)
+    path, record_path = claude_dir / LOCAL_SETTINGS, claude_dir / DEACTIVATION_RECORD
+    data, text = _read_local_settings(path)
+    record = _read_record(record_path)
+    if record is None:
+        record = {"local_settings_before": text, "local_settings_after": None, "restorable": True,
+                  "added": {"switch": False, "excludes": [], "deny": []}, "created": []}
+    elif text != record["local_settings_after"]:
+        # The Operator edited the file since the last deactivation: its recorded
+        # original no longer describes what to go back to, so reactivation must
+        # remove entries one by one instead of restoring bytes.
+        record["restorable"] = False
+    data = {} if data is None else data
+    before = json.dumps(data, sort_keys=True)
+    added, created = record["added"], record["created"]
+
+    def container(parent: dict, key: str, kind: type, label: str):
+        if key not in parent:
+            parent[key] = kind()
+            if label not in created:
+                created.append(label)
+        return parent[key]
+
+    env = container(data, "env", dict, "env")
+    if env.get(KIT_SWITCH_ENV) != "off":
+        env[KIT_SWITCH_ENV] = "off"
+        added["switch"] = True
+    excludes = container(data, "claudeMdExcludes", list, "claudeMdExcludes")
+    if FRONT_DOOR_EXCLUDE not in excludes:
+        excludes.append(FRONT_DOOR_EXCLUDE)
+        if FRONT_DOOR_EXCLUDE not in added["excludes"]:
+            added["excludes"].append(FRONT_DOOR_EXCLUDE)
+    deny_list = container(container(data, "permissions", dict, "permissions"), "deny", list, "permissions.deny")
+    for entry in deny:
+        if entry not in deny_list:
+            deny_list.append(entry)
+            if entry not in added["deny"]:
+                added["deny"].append(entry)
+    changed = json.dumps(data, sort_keys=True) != before
+    if changed:
+        new_text = _settings_text(data, text)
+        record["local_settings_after"] = new_text
+        # Record first: a crash between the two writes leaves a record whose
+        # `after` does not match, and reactivate then removes entries one by one.
+        record_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        path.write_text(new_text, encoding="utf-8")
+    return {"state": "DEACTIVATED", "changed": changed, "switch": kit_switch_state(project_root)}
+
+
+def reactivate_project(project_root: Path) -> dict:
+    """Undo deactivate_project() from its record.
+
+    If settings.local.json is byte-for-byte what deactivation wrote, its
+    original bytes are restored (or the file is removed if deactivation
+    created it). If the Operator edited it since, only the recorded Kit
+    entries are removed and only containers deactivation created are dropped.
+    Without a record, only a STUDIO_KIT=off switch is removed. Needs no Kit
+    manifest. A malformed or wrong-typed settings.local.json is refused
+    untouched. A STUDIO_KIT=off set in settings.json is the team's switch: it
+    is reported, never edited, and the state stays DEACTIVATED.
+    """
+    claude_dir = _switch_target(project_root)
+    if claude_dir is None:
+        return {"state": "NOT_INSTALLED", "changed": False}
+    path, record_path = claude_dir / LOCAL_SETTINGS, claude_dir / DEACTIVATION_RECORD
+    data, text = _read_local_settings(path)
+    record = _read_record(record_path)
+    changed = False
+    if record is not None and record["restorable"] and text is not None and text == record["local_settings_after"]:
+        if record["local_settings_before"] is None:
+            path.unlink()
+        else:
+            path.write_text(record["local_settings_before"], encoding="utf-8")
+        changed = True
+    elif data is not None:
+        before = json.dumps(data, sort_keys=True)
+        added = record["added"] if record else {"switch": True, "excludes": [], "deny": []}
+        created = record["created"] if record else []
+        env = data.get("env")
+        if added["switch"] and env is not None and env.get(KIT_SWITCH_ENV) == "off":
+            del env[KIT_SWITCH_ENV]
+        for entry in added["excludes"]:
+            if entry in data.get("claudeMdExcludes", []):
+                data["claudeMdExcludes"].remove(entry)
+        permissions = data.get("permissions")
+        deny_list = permissions.get("deny") if permissions is not None else None
+        for entry in added["deny"]:
+            if deny_list is not None and entry in deny_list:
+                deny_list.remove(entry)
+        if "permissions.deny" in created and deny_list == []:
+            del permissions["deny"]
+        for key in ("env", "claudeMdExcludes", "permissions"):
+            if key in created and data.get(key) in ({}, []):
+                del data[key]
+        if json.dumps(data, sort_keys=True) != before:
+            changed = True
+            if not data and record is not None and record["local_settings_before"] is None:
+                path.unlink()
+            else:
+                path.write_text(_settings_text(data, text), encoding="utf-8")
+    if record is not None:
+        record_path.unlink()
+    switch = kit_switch_state(project_root)
+    return {"state": "ACTIVE" if switch["switch"] == "on" else "DEACTIVATED", "changed": changed, "switch": switch}
 
 
 def main() -> int:
@@ -960,6 +1197,11 @@ def main() -> int:
     mode.add_argument("--uninstall", action="store_true",
                       help="remove this project's unchanged Kit-owned files; keeps modified and user-owned files "
                            "and never touches the user-global catalog")
+    mode.add_argument("--deactivate", action="store_true",
+                      help="turn the Kit off for this project without uninstalling it (writes only "
+                           ".claude/settings.local.json; the .env deny rules and attribution policy stay on)")
+    mode.add_argument("--reactivate", action="store_true",
+                      help="undo --deactivate: remove exactly what it added to .claude/settings.local.json")
     args = parser.parse_args()
 
     # Activation would otherwise create a mistyped path and report it ACTIVATED.
@@ -975,6 +1217,16 @@ def main() -> int:
             return 1
         print(json.dumps(result, sort_keys=True))
         print(_uninstall_summary(result, args.project.resolve()), file=sys.stderr)
+        return 0
+
+    if args.deactivate or args.reactivate:
+        try:
+            result = (deactivate_project if args.deactivate else reactivate_project)(args.project)
+        except (InstallError, OSError) as exc:
+            print(f"{'deactivate' if args.deactivate else 'reactivate'} error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        print(_switch_summary(result, args.project.resolve()), file=sys.stderr)
         return 0
 
     global_root = args.global_root if args.global_root is not None else _default_global_root()
@@ -1001,6 +1253,7 @@ def main() -> int:
                 print(f"activation error: {exc}", file=sys.stderr)
                 return 1
             result = check_activation_state(rendered_dir, args.project, global_root)
+        result["kit_switch"] = kit_switch_state(args.project)
         result["ci_budget"] = ci_budget_report(args.project)
         result["sandbox"] = sandbox_report(args.project, global_root)
         print(json.dumps(result, sort_keys=True))
@@ -1008,7 +1261,10 @@ def main() -> int:
             print(line, file=sys.stderr)
         if result["sandbox"]["warning"]:
             print(result["sandbox"]["warning"], file=sys.stderr)
-        if result["state"] == "ACTIVATED":
+        if result["state"] == "ACTIVATED" and result["kit_switch"]["switch"] == "off":
+            print(f"ACTIVATED but deactivated: {args.project.resolve()} "
+                  f"({KIT_SWITCH_ENV}=off in .claude/{result['kit_switch']['source']}).", file=sys.stderr)
+        elif result["state"] == "ACTIVATED":
             print(f"ACTIVATED: {args.project.resolve()}", file=sys.stderr)
         else:
             reason = _settings_error_reason(result.get("project_settings_error"))
@@ -1135,7 +1391,24 @@ def _uninstall_summary(result: dict, project: Path) -> str:
     line = f"UNINSTALLED: removed {len(result['removed'])} Kit files from {project}."
     if result["preserved_modified"]:
         line += " Kept the files you modified: " + ", ".join(result["preserved_modified"]) + "."
+    if result.get("deactivation_cleanup", {}).get("state") == "ERROR":
+        line += (f" Could not undo the deactivation entries ({result['deactivation_cleanup']['error']}); remove "
+                 f"{KIT_SWITCH_ENV}, the agency-workflow-kit.md exclude and the Agent()/Skill() deny rules from "
+                 f"{result['deactivation_cleanup']['left_in']} by hand.")
     return line + exclude_note
+
+
+def _switch_summary(result: dict, project: Path) -> str:
+    if result["state"] == "NOT_INSTALLED":
+        return f"Nothing to switch: the Kit is not installed in {project}."
+    if result["state"] == "ACTIVE":
+        return f"ACTIVE: the Kit is on in {project}." + ("" if result["changed"] else " Nothing changed.")
+    source = result["switch"]["source"]
+    if source == "settings.json":
+        return (f"Still DEACTIVATED: {KIT_SWITCH_ENV}=off is set in {project}/.claude/settings.json, the team's "
+                "shared settings. Remove it there to turn the Kit back on.")
+    return (f"DEACTIVATED: the Kit is off in {project}; its files stay installed. "
+            "Restart Claude Code sessions there; run --reactivate to turn it back on.")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,8 @@ GitHub Actions minutes are spent only after local evidence is green:
 
 - ``run_local_checks`` runs the project's lint, typecheck, test and build
   (``_studio/project.json`` ``commands``, else package.json scripts);
+  ``resolve_config_at`` takes those commands from a git revision instead, so
+  the finish gate can judge a branch by its base's commands (#228);
 - ``ship`` refuses uncommitted changes, empty commits and a HEAD that is
   already pushed, reruns the local checks, then pushes once and opens the
   pull request as a draft;
@@ -36,6 +38,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -330,6 +333,35 @@ def resolve_config(project_root) -> dict:
         "install": [install["executable"], *install["args"]] if install else None,
         "source": {"ciBudget": source, "commands": command_source},
     }
+
+
+_CONFIG_FILES = ("_studio/project.json", "package.json")
+
+
+def resolve_config_at(project_root, revision: str, runner: Runner | None = None) -> dict:
+    """``resolve_config`` as of a git revision: commands, mode and package
+    manager come from that revision's ``_studio/project.json``, ``package.json``
+    and lockfiles, so a branch judged against its base cannot weaken its own
+    checks (#228). Workflow files and host markers are not read: they only
+    feed the remote-check settings, which local checks do not use."""
+    root = Path(project_root)
+    runner = runner or default_runner
+    # Replacement off for every read: refs/replace/<commit> written in the
+    # worktree must not swap the revision's files for the branch's (#228).
+    commit = _out(runner, root, "--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for rel in _CONFIG_FILES:
+            shown = runner(["git", "--no-replace-objects", "show", f"{commit}:{rel}"], root)
+            if shown.returncode == 0:
+                target = Path(tmp) / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(shown.stdout, encoding="utf-8")
+        for lockfile, _ in _LOCKFILES:  # only their presence matters (package manager)
+            if runner(["git", "--no-replace-objects", "cat-file", "-e", f"{commit}:{lockfile}"], root).returncode == 0:
+                (Path(tmp) / lockfile).write_text("", encoding="utf-8")
+        config = resolve_config(tmp)
+    config["source"]["revision"] = commit
+    return config
 
 
 # --- local checks and the one push -----------------------------------------
@@ -738,6 +770,8 @@ def main(argv: list[str] | None = None) -> int:
                              "to appear), or read gh pr checks JSON from FILE or - for stdin")
     action.add_argument("--risks", action="store_true", help="report CI-minute risks; never edits")
     action.add_argument("--render-templates", type=Path, metavar="DIR", help="render the CI templates into DIR")
+    parser.add_argument("--config-from-rev", metavar="REV",
+                        help="--local-checks: take the commands and mode from this git revision (#228)")
     parser.add_argument("--base", help="base branch for --ship")
     parser.add_argument("--title", help="pull request title for --ship")
     parser.add_argument("--body-file", type=Path, help="pull request body for --ship")
@@ -757,7 +791,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.config:
             result, ok = resolve_config(root), True
         elif args.local_checks:
-            result = run_local_checks(root)
+            config = resolve_config_at(root, args.config_from_rev) if args.config_from_rev else None
+            result = run_local_checks(root, config)
+            if config is not None:
+                result["config_revision"] = config["source"]["revision"]
             ok = result["passed"]
         elif args.ship:
             if not (args.base and args.title and args.body_file):

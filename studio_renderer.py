@@ -63,8 +63,8 @@ ENTRY_RULE_RELATIVE = Path("rules") / "agency-workflow-kit.md"
 # minimal: every one of the other 29+ studio_* modules in this repo is
 # deliberately excluded, and a new module must only be added here if the
 # transitive-import closure of studio_front_door.py actually grows -- or,
-# like studio_ci_budget (#223), it is a standalone CLI the activated
-# project's own session runs (the entry rule's CI-budget procedure).
+# like studio_ci_budget (#223) and studio_learnings_check (#239), it is a
+# standalone CLI the activated project's own session runs.
 FRONT_DOOR_RUNTIME_MODULES = (
     "studio_front_door",
     "studio_planning_onramp",
@@ -87,6 +87,7 @@ FRONT_DOOR_RUNTIME_MODULES = (
     "studio_director_mcp_grants",
     "studio_run_events",
     "studio_ci_budget",
+    "studio_learnings_check",
 )
 
 # studio_capability_router.DEFAULT_MANIFEST_PATH resolves to

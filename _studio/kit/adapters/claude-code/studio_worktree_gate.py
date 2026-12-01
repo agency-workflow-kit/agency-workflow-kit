@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """PreToolUse:Bash hook: enforce native worktree isolation for agency-director.
 
+Kit switch: STUDIO_KIT=off (written to settings.local.json by
+studio_activation.py --deactivate) is checked before every gate below and
+lets every call through. Any other set value keeps every gate on.
+
 Empirical finding: agency-director's only repository-mutation path is
 Bash, and Claude Code's native worktree-isolation latch
 (worktree.bgIsolation) blocks Edit/Write in the shared checkout but not
@@ -220,6 +224,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -328,6 +333,16 @@ HANDBACK_TOOL = "SubagentHandback"
 FINISH_GATE_ENV = "STUDIO_FINISH_GATE"
 FINISH_GATE_LEDGER_ENV = "STUDIO_FINISH_GATE_LEDGER_DIR"
 FINISH_GATE_MAX_DENIES = 3
+# #228: with STUDIO_FINISH_CHECKS=on (exactly) and the finish gate in enforce,
+# a handback the gate would allow is first checked with the project's local
+# checks (studio_ci_budget.py --local-checks, installed under .claude/runtime),
+# using the base revision's commands. The default limit stays inside Claude
+# Code's 60 s default hook timeout; a longer limit needs the SubagentHandback
+# hook's `timeout` raised too.
+FINISH_CHECKS_ENV = "STUDIO_FINISH_CHECKS"
+FINISH_CHECKS_SECONDS_ENV = "STUDIO_FINISH_CHECKS_SECONDS"
+FINISH_CHECKS_DEFAULT_SECONDS = 50.0
+FINISH_CHECKS_MAX_SECONDS = 86400.0  # a larger value is invalid and falls back to the default
 # #243 Critic handback gate: an agency-critic handback must carry the
 # critic-verdict JSON (schemas/critic-verdict.schema.json); every valid
 # verdict is appended to a per-repository Critic ledger that the Critic
@@ -336,7 +351,10 @@ CRITIC_AGENT = "agency-critic"
 CRITIC_LEDGER_ENV = "STUDIO_CRITIC_LEDGER_DIR"
 CRITIC_VERDICTS = ("PASS", "FAIL", "BLOCKED_INCONCLUSIVE")
 CRITIC_RESULTS = ("pass", "fail", "inconclusive")
-_REVISION_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+# #267: at least 12 hex digits, so no commit can be ground out to share a
+# recorded prefix (7 digits fall to about 2^28 tries).
+REVISION_MIN_CHARS = 12
+_REVISION_RE = re.compile(r"[0-9a-fA-F]{%d,64}" % REVISION_MIN_CHARS)
 # #242: FAIL verdicts since the last PASS after which a new Critic for the
 # same work order is blocked; STUDIO_CRITIC_ROUND_CAP=off disables the cap.
 CRITIC_MAX_FAILS = 3
@@ -348,6 +366,10 @@ CRITIC_LEDGER_RETENTION_DAYS = 90
 # #241: STUDIO_MERGE_GATE=off disables the merge gate for a project that
 # does not use the Critic.
 MERGE_GATE_ENV = "STUDIO_MERGE_GATE"
+# STUDIO_KIT=off makes every gate in this script inert for a deactivated
+# project (studio_activation.py --deactivate). Any other set value keeps
+# the Kit on and prints a notice: a mistyped switch never drops a gate.
+KIT_SWITCH_ENV = "STUDIO_KIT"
 # #264: a longer Bash command is denied before any lexing; one 2.2 MB token
 # cost about 79 s in shlex, past Claude Code's 60 s hook timeout.
 MAX_COMMAND_CHARS = 256 * 1024
@@ -943,11 +965,12 @@ def _base_branches(directory: str) -> set[str]:
 
 
 def _same_revision(found: object, wanted: str) -> bool:
-    """Equal SHAs, or one a 7+ character prefix of the other."""
+    """Equal SHAs, or one a prefix of the other of at least
+    REVISION_MIN_CHARS characters (#267)."""
     if not isinstance(found, str):
         return False
     found, wanted = found.strip().lower(), wanted.strip().lower()
-    return min(len(found), len(wanted)) >= 7 and (found.startswith(wanted) or wanted.startswith(found))
+    return min(len(found), len(wanted)) >= REVISION_MIN_CHARS and (found.startswith(wanted) or wanted.startswith(found))
 
 
 CRITIC_TRANSCRIPT_MAX_BYTES = 50 * 1024 * 1024  # read at most the last 50 MB of a Critic transcript (#264)
@@ -1036,7 +1059,15 @@ def _transcript_confirms(row: dict, revision: str, deadline: float) -> bool:
 
 
 def _critic_passed(cwd: str, revision: str) -> bool:
-    """A PASS row for `revision` that the Critic's own transcript confirms."""
+    """A PASS row for `revision` that the Critic's own transcript confirms. A
+    short SHA (`gh pr merge --match-head-commit abc1234`) is compared as the
+    full SHA it resolves to in this repository; one that does not resolve
+    stays short and matches nothing (#267)."""
+    revision = revision.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{4,%d}" % (REVISION_MIN_CHARS - 1), revision):
+        full = _git_out(cwd, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+        if full and full.lower().startswith(revision.lower()):  # a SHA prefix, not a hex-named ref
+            revision = full
     deadline = time.monotonic() + CRITIC_TRANSCRIPT_SECONDS
     return any(row.get("verdict") == "PASS" and _same_revision(row.get("revision"), revision)
                and _transcript_confirms(row, revision, deadline) for row in _critic_rows(cwd))
@@ -1288,8 +1319,11 @@ def _merge_gate_reason(argv: list[str], cwd: str, gh_repo: str | None = None) ->
             return ("`gh pr merge` must name the reviewed head with --match-head-commit <sha>, so "
                     "the PR cannot merge a commit the Critic never saw")
         if not _critic_passed(cwd, head):
+            short = (f"; a head shorter than {REVISION_MIN_CHARS} characters counts only when it resolves "
+                     f"to a commit in this repository, so give at least {REVISION_MIN_CHARS} characters or fetch it"
+                     if len(head.strip()) < REVISION_MIN_CHARS else "")
             return (f"`gh pr merge` would merge {head}, but the Critic ledger has no PASS for it that the "
-                    "Critic's own transcript confirms")
+                    f"Critic's own transcript confirms{short}")
         return None
     if not argv or argv[0] != "git":
         return None
@@ -1646,6 +1680,101 @@ def _append_ledger(path: str, record: dict) -> None:
         pass  # a ledger failure never changes the decision
 
 
+def _check_base(path: str) -> str | None:
+    """The merge-base of HEAD with the base branch (origin's, else local),
+    computed with replace refs off (#228 Critic round 2)."""
+    for name in sorted(_base_branches(path)):
+        for ref in (f"origin/{name}", name):
+            base = _git_out(path, "--no-replace-objects", "merge-base", "HEAD", ref)
+            if base:
+                return base
+    return None
+
+
+def _finish_checks(cwd: object) -> tuple[list[str], dict]:
+    """(deny reasons, ledger record) for the project's local checks on the
+    handback's worktree, judged by the base revision's commands (#228). Only
+    a completed run that did not pass gives reasons; a timeout, a missing
+    runtime or a checker error is recorded, told to the Operator and lets the
+    handback through, since the Director's own checks still run before push."""
+    record: dict = {"ran": False, "timed_out": False}
+
+    def skipped(why: str) -> tuple[list[str], dict]:
+        record["error"] = why
+        _OPERATOR_NOTICES.append(f"FINISH GATE: the project checks could not run ({why}), so this handback "
+                                 "was not checked; run them before review.")
+        return [], record
+
+    path = _normalize_cwd(cwd)
+    if path is None or not os.path.isdir(path):
+        return skipped("the handback's cwd is missing or unusable")
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "runtime", "studio_ci_budget.py")
+    if not os.path.isfile(script):
+        return skipped(f"{script} is missing")
+    base = _check_base(path)
+    if base is None:
+        return skipped("no base revision found")
+    record["base"] = base
+    if base == _git_out(path, "--no-replace-objects", "rev-parse", "HEAD"):
+        # A base ref moved onto the branch (git update-ref, set-head) would let
+        # the branch judge itself by its own commands (#228 Critic round 1).
+        return skipped(f"the base revision {base[:12]} is the branch's own HEAD, so its commands "
+                       "cannot be trusted")
+    try:
+        seconds = float(os.environ.get(FINISH_CHECKS_SECONDS_ENV) or FINISH_CHECKS_DEFAULT_SECONDS)
+        if not 0 < seconds <= FINISH_CHECKS_MAX_SECONDS:
+            raise ValueError
+    except ValueError:
+        seconds = FINISH_CHECKS_DEFAULT_SECONDS
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.Popen([sys.executable, "-I", script, "--project", path, "--local-checks",
+                                 "--config-from-rev", base], cwd=path, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    except OSError as error:
+        return skipped(f"the checker did not start: {error}")
+    try:
+        out, err = proc.communicate(timeout=seconds)
+    except (subprocess.TimeoutExpired, OverflowError):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the checker and every command it started
+        except OSError:
+            pass
+        proc.communicate()
+        record["timed_out"] = True
+        _OPERATOR_NOTICES.append(f"FINISH GATE: the project checks did not finish within {seconds:g} s, so "
+                                 f"this handback was not checked; run them before review, or raise "
+                                 f"{FINISH_CHECKS_SECONDS_ENV} and the SubagentHandback hook timeout.")
+        return [], record
+    try:
+        result = json.loads(out)
+    except ValueError:
+        result = None
+    if not (isinstance(result, dict) and isinstance(result.get("checks"), list)):
+        tail = (err or "").strip().splitlines()[-1:] or ["no output"]
+        return skipped(f"the checker failed: {tail[0][:200]}")
+    checks = [c for c in result["checks"] if isinstance(c, dict)]
+    missing = result.get("missing") if isinstance(result.get("missing"), list) else []
+    record.update(ran=True, passed=bool(result.get("passed")), head=result.get("head"), mode=result.get("mode"),
+                  results=[{"name": c.get("name"), "passed": bool(c.get("passed"))} for c in checks],
+                  missing=missing)
+    if record["passed"]:
+        return [], record
+    reasons = []
+    for check in checks:
+        if not check.get("passed"):
+            tail = " | ".join(str(check.get("output_tail") or "").splitlines()[-10:])
+            reasons.append(f"project check {check.get('name')} failed (exit {check.get('exit_code')})"
+                           + (f": {tail}" if tail else ""))
+    if not checks:
+        reasons.append("no project checks are configured (lint, typecheck, test, build) at the base revision; "
+                       f"set them in _studio/project.json commands, or turn {FINISH_CHECKS_ENV} off")
+    elif not reasons and missing:
+        reasons.append(f"strict mode needs every project check; missing {missing} at the base revision")
+    return reasons, record
+
+
 def _finish_gate(payload: dict, held: bool = False) -> int:
     """`held`: another handback gate already denied this call, so a passing
     verdict or a loop-guard release is recorded as `held`."""
@@ -1668,11 +1797,17 @@ def _finish_gate(payload: dict, held: bool = False) -> int:
     message = tool_input.get("message") if isinstance(tool_input, dict) else None
     verdict, reasons = _finish_verdict(_specialist_result(message), work_id, criterion_ids,
                                        payload.get("cwd"))
+    checks = None
+    if verdict == "allow" and mode == "enforce" and not held and os.environ.get(FINISH_CHECKS_ENV) == "on":
+        check_reasons, checks = _finish_checks(payload.get("cwd"))
+        if check_reasons:
+            verdict, reasons = "deny", check_reasons
     ledger = _ledger_path(payload.get("session_id"))
     record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "session_id": payload.get("session_id"), "agent_id": payload.get("agent_id"),
         "agent_type": agent_type, "work_id": work_id, "mode": mode, "reasons": reasons,
+        **({"checks": checks} if checks is not None else {}),
     }
     if verdict != "deny":
         _append_ledger(ledger, {**record, "decision": "held" if held else verdict})
@@ -1776,12 +1911,16 @@ _LEDGER_GLOB_SECONDS = 1.0  # and the time spent expanding them (#263)
 _LEDGER_COMPONENT_MAX = 1024  # a longer glob component fails closed instead of a slow fnmatch (#263)
 
 
-def _pattern_reaches(pattern: str, directories: list[str], deadline: float) -> bool | None:
+def _pattern_reaches(pattern: str, directories: list[str], deadline: float,
+                     parents: bool = False) -> bool | None:
     """Whether a glob pattern can match a ledger directory or a path inside it,
     compared component by component and case-insensitively, with no
     filesystem access (#263). A ** component matches any number of
-    directories, as zsh and bash's globstar expand it. None when a component is
-    longer than _LEDGER_COMPONENT_MAX or the deadline passes."""
+    directories, as zsh and bash's globstar expand it. With `parents`, whether
+    it matches a parent of a ledger directory exactly (not the root), where,
+    as in the shell, only a component that starts with "." matches a
+    dot-directory (#267 Critic round 2 N4). None when a component is longer
+    than _LEDGER_COMPONENT_MAX or the deadline passes."""
     parts = [p for p in os.path.normpath(pattern).split(os.sep) if p]
     if any(len(p) > _LEDGER_COMPONENT_MAX for p in parts):
         return None
@@ -1800,19 +1939,27 @@ def _pattern_reaches(pattern: str, directories: list[str], deadline: float) -> b
                 continue
             seen.add((pi, ti))
             if ti == len(target):
-                return True  # the ledger itself; later parts name paths inside it
+                if not parents or all(p == "**" for p in parts[pi:]):
+                    return True  # the ledger itself; later parts name paths inside it
+                continue
             if pi == len(parts):
                 continue
+            hidden = parents and target[ti].startswith(".")
             if parts[pi] == "**":
-                stack += [(pi + 1, ti), (pi, ti + 1)]
-            elif fnmatch.fnmatchcase(target[ti].casefold(), parts[pi].casefold()):
+                stack.append((pi + 1, ti))
+                if not hidden:
+                    stack.append((pi, ti + 1))
+            elif (not hidden or parts[pi].startswith(".")) and fnmatch.fnmatchcase(
+                    target[ti].casefold(), parts[pi].casefold()):
                 stack.append((pi + 1, ti + 1))
         return False
 
     try:
         for directory in directories:
             for form in {os.path.abspath(directory), os.path.realpath(directory)}:
-                if reaches([p for p in form.split(os.sep) if p]):
+                components = [p for p in form.split(os.sep) if p]
+                targets = [components[:k] for k in range(1, len(components))] if parents else [components]
+                if any(reaches(target) for target in targets):
                     return True
     except TimeoutError:
         return None
@@ -1899,6 +2046,179 @@ _ASSIGNMENT_TOKEN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
 _SHELL_OPERATOR_CHARS = set(";&|()<>")
 
 
+_BRACE_WORD_LIMIT = 256  # words one brace expansion may produce before failing closed (#267)
+_BRACE_SEQ_RE = re.compile(r"(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?|([A-Za-z])\.\.([A-Za-z])")
+_EXTGLOB_RE = re.compile(r"([@?+*!])\(([^()]*)\)")
+_EXTGLOB_PASSES = 64  # nesting levels of extglob modelled before the rest reads as `*` (#267)
+_BRACE_TOTAL_CHARS = 8 * 1024 * 1024  # total text one brace expansion may produce (#267)
+
+
+def _extglob_to_braces(command: str) -> str:
+    """Extglob groups as the ledger guard models them (#267 Critic round 2):
+    @(a|b) and ?(a|b) become brace alternatives ({a,b}, {,a,b}); +(…), *(…)
+    and !(…) become `*`. Text only, for path matching."""
+    def convert(match: re.Match) -> str:
+        kind, alternatives = match.group(1), match.group(2).split("|")
+        if kind == "@":
+            return "{" + ",".join(alternatives + ([""] if len(alternatives) == 1 else [])) + "}"
+        if kind == "?":
+            return "{," + ",".join(alternatives) + "}"
+        return "*"
+    # Innermost groups first, until none is left, so nested groups are read
+    # too (#267 Critic round 3 B4); past the pass cap the rest of a word with
+    # a group left in it reads as `*`.
+    for _ in range(_EXTGLOB_PASSES):
+        converted = _EXTGLOB_RE.sub(convert, command)
+        if converted == command:
+            return command
+        command = converted
+    return re.sub(r"[@?+*!]\([^\s;&|<>]*", "*", command)
+
+
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+                "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+_ANSI_HEX = {"x": 2, "u": 4, "U": 8}
+
+
+def _ansi_c_value(body: str) -> str:
+    """The text of a $'...' body as bash produces it: escapes decoded, the
+    string ending at the first NUL (#267 Critic round 6)."""
+    out, index = [], 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\" or index + 1 >= len(body):
+            out.append(char)
+            index += 1
+            continue
+        code = body[index + 1]
+        if code in _ANSI_SIMPLE:
+            value, index = _ANSI_SIMPLE[code], index + 2
+        elif code in _ANSI_HEX:
+            digits = re.match(r"[0-9a-fA-F]{1,%d}" % _ANSI_HEX[code], body[index + 2:])
+            if not digits:
+                out.append(body[index:index + 2])
+                index += 2
+                continue
+            try:
+                value = chr(int(digits.group(0), 16))
+            except (ValueError, OverflowError):
+                value = ""
+            index += 2 + len(digits.group(0))
+        elif code in "01234567":
+            digits = re.match(r"[0-7]{1,3}", body[index + 1:]).group(0)
+            value, index = chr(int(digits, 8) & 0xFF), index + 1 + len(digits)  # one byte, as bash
+        elif code == "c" and index + 2 < len(body):
+            value, index = chr(ord(body[index + 2].upper()) ^ 0x40), index + 3
+        else:
+            value, index = body[index:index + 2], index + 2
+        if value == "\x00":
+            break  # bash ends a $'...' string at a NUL
+        out.append(value)
+    return "".join(out)
+
+
+def _expand_ansi_strings(command: str) -> str:
+    """`command` with every $'...' string replaced by its value in single
+    quotes and $"..." read as "...", walking quotes and backslashes as the
+    shell does, so escapes are decoded only where bash decodes them (#267
+    Critic round 6). An unclosed $'... is left as written."""
+    out, index, size = [], 0, len(command)
+    while index < size:
+        char = command[index]
+        if char == "\\" and command.startswith("\n", index + 1):
+            index += 2  # a line continuation: bash removes it and joins the word (#267 round 7)
+        elif char == "\\":
+            out.append(command[index:index + 2])
+            index += 2
+        elif char == "'":
+            close = command.find("'", index + 1)
+            close = size - 1 if close < 0 else close
+            out.append(command[index:close + 1])
+            index = close + 1
+        elif char == '"':
+            position = index + 1
+            while position < size and command[position] != '"':
+                position += 2 if command[position] == "\\" else 1
+            out.append(command[index:position + 1].replace("\\\n", ""))  # continuations here too
+            index = position + 1
+        elif char == "$" and command.startswith("$'", index):
+            position = index + 2
+            while position < size and command[position] != "'":
+                position += 2 if command[position] == "\\" else 1
+            if position >= size:
+                out.append(command[index:])
+                break
+            value = _ansi_c_value(command[index + 2:position])
+            out.append("'" + value.replace("'", "'\\''") + "'")
+            index = position + 1
+        elif char == "$" and command.startswith('$"', index):
+            index += 1  # $"..." is a locale string: read as "..."
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def _brace_group(word: str) -> tuple[int, int, list[str]] | None:
+    """The first brace group bash would expand in `word`: (start, end, the
+    alternatives), or None. `${…}` is a variable, not a group. One pass pairs
+    every brace, so unclosed braces cost linear time (#267 Critic round 3 B3)."""
+    stack: list[list] = []  # [position, is a ${…} variable, top-level commas]
+    pairs: dict[int, tuple[int, list[int]]] = {}
+    for index, char in enumerate(word):
+        if char == "{":
+            stack.append([index, index > 0 and word[index - 1] == "$", []])
+        elif char == "}" and stack:
+            start, variable, commas = stack.pop()
+            if not variable:
+                pairs[start] = (index, commas)
+        elif char == "," and stack:
+            stack[-1][2].append(index)
+    for start in sorted(pairs):
+        end, commas = pairs[start]
+        if commas:
+            cuts = [start + 1, *[c + 1 for c in commas]]
+            stops = [*commas, end]
+            return start, end, [word[a:b] for a, b in zip(cuts, stops)]
+        seq = _BRACE_SEQ_RE.fullmatch(word[start + 1:end]) if end - start <= 64 else None  # sequences are short
+        if seq and seq.group(1) is not None:
+            first, last = int(seq.group(1)), int(seq.group(2))
+            step = abs(int(seq.group(3) or 1)) or 1
+            if abs(last - first) // step >= _BRACE_WORD_LIMIT:
+                return start, end, ["*"] * (_BRACE_WORD_LIMIT + 1)
+            values = range(first, last + (1 if last >= first else -1), step if last >= first else -step)
+            return start, end, [str(v) for v in values]
+        if seq:
+            a, b = ord(seq.group(4)), ord(seq.group(5))
+            return start, end, [chr(c) for c in (range(a, b + 1) if b >= a else range(a, b - 1, -1))]
+    return None
+
+
+def _expand_braces(word: str, deadline: float | None = None) -> list[str] | None:
+    """`word` after bash brace expansion, nested groups included; None when it
+    would produce more than _BRACE_WORD_LIMIT words or _BRACE_TOTAL_CHARS of
+    text, or the deadline passes (#267 Critic round 2 B1, round 3 B3)."""
+    done, todo = [], [word]
+    while todo:
+        if deadline is not None and time.monotonic() > deadline:
+            return None
+        if sum(map(len, todo)) + sum(map(len, done)) > _BRACE_TOTAL_CHARS:
+            return None
+        current = todo.pop()
+        group = _brace_group(current)
+        if group is None:
+            done.append(current)
+        else:
+            start, end, alternatives = group
+            if (len(done) + len(todo) + len(alternatives) > _BRACE_WORD_LIMIT
+                    or len(current) * len(alternatives) > _BRACE_TOTAL_CHARS):
+                return None
+            todo += [current[:start] + alt + current[end + 1:] for alt in alternatives]
+        if len(done) + len(todo) > _BRACE_WORD_LIMIT:
+            return None
+    return done
+
+
 def _expand_known(text: str, env: dict) -> str:
     """$NAME and ${NAME} replaced from `env`; anything else left as written."""
     def value(match: re.Match) -> str:
@@ -1920,10 +2240,18 @@ def _unresolved_reaches(token: str, cwd: str, dirs: list[str], distinctive: set[
         token if os.path.isabs(token) else os.path.join(cwd or os.getcwd(), token))
     parts = ["**" if _VAR_RUN_RE.fullmatch(p) else _VAR_RUN_RE.sub("*", p) for p in path.split(os.sep)]
     reach = _pattern_reaches(os.sep.join(parts), dirs, deadline)
-    if not reach:
-        return reach
+    if reach is None:
+        return None
     literal = [p.casefold() for p in parts if p.strip("*?")]
-    return any(fnmatch.fnmatchcase(name, p) for p in literal for name in distinctive)
+    if reach and any(fnmatch.fnmatchcase(name, p) for p in literal for name in distinctive):
+        return True
+    if parts[-1].strip("*?"):
+        # A parent, when the word ends in a literal component (`$X/.local/state`;
+        # `$f` alone never does), whatever the ledger probe said: #267 Critic
+        # round 3 B1, round 4 B3.
+        return _pattern_reaches(os.sep.join(parts), [d for d in dirs if os.path.isdir(d)],
+                                deadline, parents=True)
+    return False
 
 
 def _physical_prefix(path: str) -> str:
@@ -1948,7 +2276,9 @@ def _names_ledger(command: str, cwd: str) -> str:
     assignments, and a link made by `ln` earlier in the command is followed
     (#264)."""
     dirs = _ledger_dirs()
-    decoded = _decode_ansi(command)
+    # Line continuations removed first, as bash does, so a name split across
+    # lines still matches (#267 Critic round 7 B2).
+    decoded = _decode_ansi(re.sub(r"\\\r?\n", "", command))
     names = {"critic-ledger", CRITIC_LEDGER_ENV.casefold()}
     for directory in dirs:
         names |= {directory.casefold(), os.path.realpath(directory).casefold()}
@@ -1963,13 +2293,24 @@ def _names_ledger(command: str, cwd: str) -> str:
     distinctive = {"critic-ledger", "agency-workflow-kit"} | {os.path.basename(d).casefold() for d in dirs}
     flat = re.sub(r"[\"'\\{},]", "", decoded).casefold()
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        # Lexed as the shell would spell it after $'...' decoding, so a path
+        # component like $'\x73'tate reads `state` (#267 Critic round 3 B1).
+        # Escapes decoded only inside $'...', which ends at a NUL, as bash does;
+        # a raw NUL byte is dropped, never passed on to stat (#267 Critic round
+        # 4 B2, rounds 5 and 6).
+        lexable = _expand_ansi_strings(command).replace("\x00", "")
+        lexer = shlex.shlex(_extglob_to_braces(lexable), posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
-        tokens = flat.split()
+        tokens = _extglob_to_braces(flat.replace("\x00", "")).split()
     env, links = dict(os.environ), {}
     globs, deadline = 0, time.monotonic() + _LEDGER_GLOB_SECONDS
+    # #267: from a working directory that is a ledger parent or inside a ledger,
+    # a bare word is a relative path too (`rm -rf state` in ~/.local).
+    here = cwd or os.getcwd()
+    near = bool(existing) and (_ledger_ancestor(here, existing)
+                               or _path_reaches_ledger(here, False, existing, deadline) != "")
     for index, token in enumerate(tokens):
         assignment = _ASSIGNMENT_TOKEN_RE.fullmatch(token)
         if assignment:
@@ -1993,8 +2334,18 @@ def _names_ledger(command: str, cwd: str) -> str:
                     for name in {link.rstrip(os.sep) or os.sep, os.path.join(link, os.path.basename(target))}:
                         links[name.replace(os.sep + "." + os.sep, os.sep)] = (
                             target if os.path.isabs(target) else os.path.join(os.path.dirname(name), target))
-        if not any(c in token for c in "/~*?[$") and not token.startswith("."):
-            continue
+        if not any(c in token for c in "/~*?[$") and not token.startswith(".") and not (near and token):
+            # A bare word, unless it names a symlink in the cwd (#267 N1).
+            words = _expand_braces(token, deadline) if "{" in token else [token]
+            if words is None:
+                # Too many words to list: fail closed only when a symlink here
+                # that the word could name leads to a ledger or a parent
+                # (#267 Critic round 4 B1), so `echo {1..1000}` still runs.
+                if _risky_link_matches(token, here, existing, deadline):
+                    return "budget"
+                continue
+            if not any(word and os.path.islink(os.path.join(here, word)) for word in words):
+                continue
         expanded = os.path.expanduser(_expand_known(token, env))
         if "$" in token and any(name in expanded.casefold() for name in names):
             return "named"
@@ -2006,23 +2357,81 @@ def _names_ledger(command: str, cwd: str) -> str:
                 return "named"
         if not existing:
             continue
-        path = expanded if os.path.isabs(expanded) else os.path.join(cwd or os.getcwd(), expanded)
-        is_glob = any(c in path for c in "*?[")
-        globs += is_glob
-        if globs > _LEDGER_GLOB_BUDGET:
+        # The shell expands braces into separate words, each a path of its own
+        # (#267 Critic round 2 B1); too many words fail closed.
+        words = _expand_braces(expanded, deadline) if "{" in expanded else [expanded]
+        if words is None:
             return "budget"
-        if len(path) > 64 * _LEDGER_COMPONENT_MAX:
-            return "budget"
-        forms = [path]
-        plain = path.replace(os.sep + "." + os.sep, os.sep)
-        for link, target in links.items():
-            if plain == link or plain.startswith(link + os.sep):
-                forms.append(target + plain[len(link):])
-        for form in forms:
-            how = _path_reaches_ledger(form, is_glob, existing, deadline)
-            if how:
-                return how
+        for word in words:
+            path = word if os.path.isabs(word) else os.path.join(cwd or os.getcwd(), word)
+            is_glob = any(c in path for c in "*?[")
+            globs += is_glob
+            if globs > _LEDGER_GLOB_BUDGET:
+                return "budget"
+            if len(path) > 64 * _LEDGER_COMPONENT_MAX:
+                return "budget"
+            forms = [path]
+            plain = path.replace(os.sep + "." + os.sep, os.sep)
+            for link, target in links.items():
+                if plain == link or plain.startswith(link + os.sep):
+                    forms.append(target + plain[len(link):])
+            for form in forms:
+                how = _path_reaches_ledger(form, is_glob, existing, deadline)
+                if how:
+                    return how
     return ""
+
+
+def _risky_link_matches(token: str, here: str, existing: list[str], deadline: float) -> bool:
+    """Whether a symlink in `here` whose name the brace word `token` could
+    produce (its braced part read as `*`) leads to a ledger directory or one
+    of its parents (#267 Critic round 4 B1)."""
+    first, last = token.find("{"), token.rfind("}")
+    pattern = token[:first] + "*" + token[last + 1:] if 0 <= first < last else token
+    try:
+        entries = list(os.scandir(here or "."))
+    except (OSError, ValueError):
+        return False
+    for entry in entries:
+        if time.monotonic() > deadline:
+            return True
+        try:
+            if not (entry.is_symlink() and fnmatch.fnmatchcase(entry.name, pattern)):
+                continue
+        except (OSError, ValueError):
+            continue
+        if _ledger_ancestor(entry.path, existing) or _path_reaches_ledger(entry.path, False, existing, deadline):
+            return True
+    return False
+
+
+def _ledger_ancestor(path: str, existing: list[str]) -> bool:
+    """#267: whether `path` resolves to a parent (at any depth) of a ledger
+    directory. Deleting, moving or extracting over a parent deletes the audit
+    trail and resets the round cap, so a write to one counts as naming the
+    ledger. The filesystem root is left out: a bare `/` is a common argument
+    (`tr / _`, `cut -d /`) and never a target worth guarding here.
+
+    Decided by identity (os.path.samefile on every parent of each ledger
+    path, as configured and as resolved), not by spelling, so case on a
+    case-insensitive filesystem and a symlinked directory on the ledger path
+    are both seen (#267 Critic round 1 B1)."""
+    try:
+        if not os.path.isdir(path) or os.path.samefile(path, os.sep):
+            return False
+    except (OSError, ValueError):
+        return False
+    for directory in existing:
+        for start in dict.fromkeys((os.path.abspath(directory), os.path.realpath(directory))):
+            probe = os.path.dirname(start)
+            while probe != os.path.dirname(probe):  # every parent except the root
+                try:
+                    if os.path.samefile(probe, path):
+                        return True
+                except (OSError, ValueError):
+                    pass
+                probe = os.path.dirname(probe)
+    return False
 
 
 def _path_reaches_ledger(path: str, is_glob: bool, existing: list[str], deadline: float) -> str:
@@ -2032,17 +2441,20 @@ def _path_reaches_ledger(path: str, is_glob: bool, existing: list[str], deadline
         # The lexical match first, then the same pattern with its glob-free
         # prefix resolved physically, so a symlink there is seen (#264 B2).
         for form in dict.fromkeys((path, _physical_prefix(path))):
-            reach = _pattern_reaches(form, existing, deadline)
-            if reach is None:
-                return "budget"
-            if reach:
-                return "named"
+            for parents in (False, True):
+                reach = _pattern_reaches(form, existing, deadline, parents=parents)
+                if reach is None:
+                    return "budget"
+                if reach:
+                    return "named"
         candidates = _bounded_glob(path, deadline)
         if candidates is None:
             return "budget"
     else:
         candidates = [path]
     for candidate in candidates or [path]:
+        if _ledger_ancestor(candidate, existing):
+            return "named"
         probe = candidate
         while True:
             if time.monotonic() > deadline:
@@ -2082,7 +2494,7 @@ def _ledger_guard(payload: dict) -> str | None:
                 "of them reaches the Critic ledger. Use narrower patterns or split the command, and "
                 "retry.\n")
     return ("CRITIC LEDGER: this command names the Critic ledger directory "
-            f"({_critic_ledger_dir()}). Only the gate writes it, from a Critic handback; a forged or "
+            f"({_critic_ledger_dir()}) or one of its parents. Only the gate writes it, from a Critic handback; a forged or "
             "deleted row would mislead the merge gate and the round cap. Inspect it with the "
             "Read tool (or plain cat/head/tail/ls); search for the name with the Grep tool, and "
             "put a commit message that mentions it in a file (git commit -F <file>).\n")
@@ -2100,7 +2512,8 @@ def _critic_problems(result: dict | None, work_id: str | None,
         problems.append(f"verdict {verdict!r} must be exactly one of {list(CRITIC_VERDICTS)}")
     revision = result.get("reviewed_revision") or result.get("verified_revision")
     if not (isinstance(revision, str) and _REVISION_RE.fullmatch(revision.strip())):
-        problems.append("reviewed_revision must be the git revision (SHA) that was reviewed")
+        problems.append("reviewed_revision must be the git revision (SHA) that was reviewed, "
+                        f"at least {REVISION_MIN_CHARS} hex characters")
     found = result.get("work_id")
     if not (isinstance(found, str) and found.strip()):
         problems.append("work_id is missing")
@@ -2556,6 +2969,11 @@ def _dispatch() -> int:
 
     if not isinstance(payload, dict):
         return 0
+    switch = os.environ.get(KIT_SWITCH_ENV)
+    if switch == "off":
+        return 0
+    if switch not in (None, "", "on"):
+        _OPERATOR_NOTICES.append(f"{KIT_SWITCH_ENV}={switch!r} is not 'off' or 'on', so the Kit's gates stay on.")
     if payload.get("hook_event_name") in STOP_EVENTS:
         return _check_stop(payload)
     if payload.get("tool_name") == AGENT_TOOL:

@@ -19,3 +19,5 @@ Run each step from inside the project and stop at the first failure. Show the us
 6. On `ACTIVATED`, tell the user to start a new Claude Code session inside this project (exit, then run `claude` here). The Front Door rule and hooks load at session start, so this session does not have them yet.
 
 To remove the Kit from this project, confirm with the user, then run `python3 "${CLAUDE_SKILL_DIR}/../../studio_activation.py" --project "$(git rev-parse --show-toplevel)" --uninstall`. It removes only the Kit files that still match the journal and reports any file the user modified. It never touches `~/.claude`, which other projects share.
+
+To turn the Kit off without removing it, run the same command with `--deactivate` instead of `--uninstall`; `--reactivate` turns it back on. It writes only `.claude/settings.local.json` and deletes nothing. Tell the user to start a new session afterwards.
