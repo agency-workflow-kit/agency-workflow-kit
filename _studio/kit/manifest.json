@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "kit": {
     "name": "agency-workflow-kit",
-    "version": "1.4.0-rc.2",
-    "visibility": "public-beta",
+    "version": "1.4.0",
+    "visibility": "public",
     "runtime_target": "claude-code",
     "runtime_readiness": "implementation_freeze_ready"
   },

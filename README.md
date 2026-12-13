@@ -1,8 +1,8 @@
 # Agency Workflow Kit
 
-![Public beta 1.4.0-rc.2](https://img.shields.io/badge/public_beta-1.4.0--rc.2-FF5B1F) ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2A2D33)
+![Release 1.4.0](https://img.shields.io/badge/release-1.4.0-FF5B1F) ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2A2D33)
 
-> **Public beta: `1.4.0-rc.2`. Not stable.** Interfaces, files and commands may change before `1.4.0`. The current stable release is `1.3.0`. Read [Known limitations](RELEASE-NOTES.md#known-limitations) before you use it on a project that matters.
+> **Stable release: `1.4.0`.** Read [Known limitations](RELEASE-NOTES.md#known-limitations) before you use it on a project that matters.
 
 Agency Workflow Kit adds a governed way of working to [Claude Code](https://docs.claude.com/en/docs/claude-code/overview). Your session routes each task, bounded specialists do the work, an independent Critic checks the exact revision, and nothing merges, deploys or ships until you say so.
 
@@ -11,7 +11,7 @@ Agency Workflow Kit adds a governed way of working to [Claude Code](https://docs
 Needs macOS or Linux, `git`, Python 3.12 or newer and the Claude Code CLI. Paste this from inside your project's folder:
 
 ```bash
-claude plugin marketplace add agency-workflow-kit/agency-workflow-kit#v1.4.0-rc.2 && claude plugin install agency-workflow-kit@agency-workflow-kit && claude "/agency-workflow-kit:activate"
+claude plugin marketplace add agency-workflow-kit/agency-workflow-kit#v1.4.0 && claude plugin install agency-workflow-kit@agency-workflow-kit && claude "/agency-workflow-kit:activate"
 ```
 
 The first two commands install the Kit as a Claude Code plugin, pinned to the release tag, once per machine. The third opens Claude Code and activates your project: it checks first, prints `ACTIVATED`, or says why it stopped. Then start a new session in the project so the Front Door rule and hooks load. In another project, run `/agency-workflow-kit:activate` there. The [Quick Start](QUICKSTART.md) covers what gets written, the install without the plugin, update and removal.
@@ -77,13 +77,13 @@ Installed to `~/.claude/agents`. Each agent's model and effort are pinned in its
 
 - macOS or Linux, with `git`.
 - Python 3.12 or newer. The Kit uses only the standard library.
-- Claude Code CLI. Version `2.1.301` is formally qualified. `2.1.302` has real-project dogfood evidence. `2.1.308`, `2.1.309` and `2.1.310` were observed in release certification and real-project dogfood, without formal qualification. Other newer patch versions are not formally qualified yet.
+- Claude Code CLI. Version `2.1.301` is formally qualified. `2.1.302` has real-project dogfood evidence. `2.1.308`, `2.1.309` and `2.1.310` were observed in release certification and real-project dogfood, without formal qualification. `2.1.328` and `2.1.333` were observed in `1.4.0` release certification and evaluation, without formal qualification. Other newer patch versions are not formally qualified yet.
 
 **Start Claude Code inside the activated project, or inside the activated worktree.** A session started in another checkout does not load that project's Kit rule or hooks. The [Quick Start](QUICKSTART.md) covers installation, activation, update and removal.
 
 ## Known limitations
 
-This is a beta. See [Known limitations](RELEASE-NOTES.md#known-limitations) in the release notes.
+See [Known limitations](RELEASE-NOTES.md#known-limitations) in the release notes.
 
 ## Reporting
 

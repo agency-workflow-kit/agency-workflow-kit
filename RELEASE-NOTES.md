@@ -1,6 +1,86 @@
 # Release notes
 
+## 1.4.0: stable release
+
+This is the third stable release of Agency Workflow Kit. It follows the `1.3.0` stable release and carries everything from the two `1.4.0-rc.1` and `1.4.0-rc.2` public betas. Its runtime code is identical to the published `1.4.0-rc.2` (only the kit manifest and the public version files differ). Before this release, eight live task-matrix rows ran twice each on `1.3.0` and on `1.4.0-rc.2`, on copies of the same project with only the Kit changed: 32 of 32 sessions passed, with no regressions. A planned week of real-project use of `1.4.0-rc.2` (2026-12-02 to 2026-12-09) recorded no Kit runs, and the maintainer waived that criterion on 2026-12-14. One defect was reported in that week; it is older than this line and is listed under Known limitations (`kitVersion`).
+
+### New since 1.3.0
+
+- **Authorize a gated run from your session.** A governed run that stops `GATED` at a prepared gate action now saves its payload, and the Director reports the action and returns. When you authorize that action, your session runs the installed Front Door with `--authorize <task_id>`, which releases the saved run. The Director is not resumed for it. `DONE` records the release; merging stays yours.
+- **Critic verdicts have a fixed shape.** An `agency-critic` handback must end with a verdict JSON block: one `PASS`, `FAIL` or `BLOCKED_INCONCLUSIVE`, the reviewed commit, the work id, and one result with evidence per acceptance criterion. A `PASS` needs every result to pass. A handback missing any of these is sent back with the list of what is missing. The check follows the finish check's `STUDIO_FINISH_GATE` setting and stops blocking after three attempts.
+- **Critic revisions need at least 12 characters.** The Critic gate holds a verdict whose `reviewed_revision` is shorter than 12 hex characters, and a ledger `PASS` matches a commit only by a prefix of at least 12 characters. A shorter `--match-head-commit` SHA counts only when it is the prefix of a commit in the repository.
+- **Critic ledger.** Every valid verdict is appended to a ledger for the repository, under `~/.local/state/agency-workflow-kit/critic-ledger/` by default (`$XDG_STATE_HOME` or `STUDIO_CRITIC_LEDGER_DIR` change the location). To keep other agents from writing it, a Bash command that names the ledger directory is blocked unless it is a plain read, and activation adds the `permissions.deny` rule `Edit(~/.local/state/agency-workflow-kit/critic-ledger/**)`. The check resolves variables the command itself sets (`NAME=value`, `export NAME=value`), treats a variable it cannot resolve as a wildcard when the rest of the path names the ledger, and lets `**` span any number of directory levels. The guard also covers the ledger's parent directories: a Bash command that writes to any parent of a ledger directory is blocked unless the whole command is a plain read: `ls ~/.local/state` still runs, while `rm -rf`, `mv` or `tar -C` on a parent, and reads that are not on the allowlist such as `find` or `du`, are blocked. Your home directory is a parent of the default ledger, so `cd ~ && …`, `cp f ~/` and `chmod 700 ~` are blocked too: `cd` into the project, or name a path below the home directory. A literal `~` word counts as the home directory (`grep -rn '~' .` is blocked). A custom `STUDIO_CRITIC_LEDGER_DIR` protects every parent up to the filesystem root the same way, so keep it in a directory of its own.
+- **Critic round cap.** Once three Critic runs have returned `FAIL` for the same work order since its last `PASS`, the next Critic call for that work order is blocked and the Director is told to escalate to you. Only Critic briefs that carry the work order's `studio-work-order-id:` line count. `STUDIO_CRITIC_ROUND_CAP=off` turns the cap off.
+- **Merge gate.** In every session of an activated project, a command that would put a commit on the base branch (`gh pr merge`, `git merge` with the base checked out, or a `git push` to the base) is blocked unless the Critic ledger has a `PASS` for that exact commit that the Critic's own transcript confirms (next item). `gh pr merge` must also name the reviewed head with `--match-head-commit <sha>`. Shell wrappers such as `bash -c`, `eval` and `env`, flags placed before the `gh` subcommand, and GraphQL merge calls are checked too. A merge-relevant command the gate cannot parse, or a failure inside the gate itself, blocks the command. `STUDIO_MERGE_GATE=off` turns the gate off, for a project that does not use the Critic.
+- **A `PASS` counts only when the Critic's own transcript confirms it.** Each ledger row records the session transcript, which must lie under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). The merge gate then reads the Critic's subagent transcript next to it: the `agent-<id>.meta.json` file Claude Code writes beside it must name `agency-critic`, and the Critic's handback there must carry that `PASS` for that commit and pass the Critic check against the Critic's own brief. A row that is not confirmed this way unlocks nothing.
+- **Sandbox warning.** Activation and `--check-only` print a warning when Claude Code's sandbox is off or not set, and report it as `sandbox` in their JSON. They do not change any sandbox setting. Turn the sandbox on with `/sandbox` or `"sandbox": {"enabled": true}` in your settings.
+- **Long commands are denied.** In every session of an activated project, a Bash command over 256 KB is denied as too long to check. Put long content in a file and pass the file instead.
+- **Read-only Director commands pass the worktree gate.** In the shared checkout, a Director-led Bash command made only of read-only commands (`pwd`, `ls`, `cat`, `git status`, `git log`, `git diff` and similar) is no longer blocked. Any other command still needs a linked worktree.
+- **Agents pinned to the 5.5 models.** `agency-director` and `agency-critic` now pin `claude-opus-5-5`; `agency-researcher`, `agency-coder` and `agency-resolver` pin `claude-sonnet-5-5`.
+- **Turn the Kit off in one project.** `python3 studio_activation.py --project <project> --deactivate` writes only `.claude/settings.local.json`: `STUDIO_KIT=off`, which every Kit gate checks first, an exclude for the Front Door rule, and deny rules that hide the Kit agents and skills in that project. No file is deleted; what was added is recorded in `.claude/.studio-deactivation.json`. The `.env` deny rules and the attribution policy stay on. Start a new session to pick it up. `--reactivate` removes exactly what deactivation added: an unedited `settings.local.json` is restored byte for byte, and edits you made in between are kept. While the project is deactivated, `--check-only` still reports `ACTIVATED`, because the Kit is installed, and says the project is deactivated. A `STUDIO_KIT` value other than `off` or `on` keeps every gate on and prints a notice. The `/agency-workflow-kit:activate` skill knows both commands.
+- **Local checks before a handback (opt-in).** Set `STUDIO_FINISH_CHECKS=on` in `.claude/settings.local.json` `"env"`, and with the finish gate in `enforce` it runs the project's lint, typecheck, test and build (`studio_ci_budget.py --local-checks`) before a coder or resolver can hand work back. The check commands come from the commit the branch started from (its merge-base with the base branch), so a branch that edits its own `commands` is still judged by the base commands. A failing check denies the handback with the check named and the last lines of its output. A run that does not finish within `STUDIO_FINISH_CHECKS_SECONDS` (default 50), a missing runtime, a checker error or no usable base revision lets the handback through, records it and tells you. A project with no check commands is denied, so leave the switch off there.
+- **Check the `docs/LEARNINGS.md` Rules against the code.** `python3 .claude/runtime/studio_learnings_check.py --project .` reads the backticked file paths and code symbols in each Rule and reports the Rule as `OUTDATED` (a named path or symbol is gone, with the commit that deleted or last changed it), `CURRENT` (every named path and symbol still appears in the tracked files, which does not prove the Rule is still right) or `UNPROVEN` (nothing it can test). It never edits the file. The Director runs it when you ask, or after a Resolver adds or changes a Rule, has a fresh Researcher compare the other Rules with the code, and reports any conflict to you. A Rule is retired only with your approval through `studio-gate` (`--retire R<n> --approval "<record>"`), into a `## Retired Rules` section; `## Log` entries are never edited or deleted. The checker is installed in every activated project's `.claude/runtime/`.
+
+### Changed since 1.3.0
+
+- **The installed kit manifest drops two release fields.** `_studio/kit/manifest.json` no longer carries `manifest_status` or `release_gate`. They recorded the maintainers' release decisions, not anything the Kit does.
+
+### Fixed since 1.3.0
+
+- **A missing gate script no longer blocks every call.** The hook command looks for `studio_worktree_gate.py` under `$CLAUDE_PROJECT_DIR`, then under the repository's top level. If neither exists, it prints a warning and lets the call through, instead of failing every gated call.
+- **YAML comments no longer change the CI-minute risk report.** The activation check now ignores whole-line comments in a workflow file, so a commented-out step neither raises nor hides a risk.
+
+### Updating from 1.4.0-rc.2
+
+Plugin route: `claude plugin marketplace remove agency-workflow-kit && claude plugin marketplace add agency-workflow-kit/agency-workflow-kit#v1.4.0 && claude plugin install agency-workflow-kit@agency-workflow-kit`, then run `/agency-workflow-kit:activate` in each project. Clone route: follow [Quick Start step 8](QUICKSTART.md#8-update) from a linked worktree of the new tag, user-global scope first, then each project. The set of installed files and a project's settings do not change. A project activated from `1.4.0-rc.2` still reports `ACTIVATED` after the update, without activating it again. From `1.4.0-rc.1`, the update also adds `runtime/studio_learnings_check.py` at user-global and project scope, likewise without activating again.
+
+### Updating from 1.3.0
+
+Use the same commands as above. The update adds one installed file, `runtime/studio_learnings_check.py`, at user-global and project scope. Updating does not change a project's settings: the new hook command and the Critic ledger `deny` rule are written only when you activate the project again. Until then it reports as not `ACTIVATED`. Files you own are not changed.
+
+### Included
+
+- Five Kit agents: `agency-director`, `agency-researcher`, `agency-coder`, `agency-resolver`, `agency-critic`. Each pins its model and effort in its frontmatter.
+- Core skills, the Front Door entry rule, and the Front Door runtime that selects `DIRECT`, `DELEGATE` or `DIRECTOR`.
+- A worktree gate hook, plus worktree-isolation settings composed at project scope.
+- Commands to activate, inspect, preview, authorize, update, recover and uninstall, all journaled and fail-closed.
+
+### Supported runtime
+
+- Claude Code CLI `2.1.301`: formally qualified.
+- Claude Code CLI `2.1.302`: real-project dogfood evidence.
+- Claude Code CLI `2.1.308`, `2.1.309`, `2.1.310`: observed in release certification and real-project dogfood, not formally qualified.
+- Claude Code CLI `2.1.328`, `2.1.333`: observed in `1.4.0` release certification and evaluation, not formally qualified.
+- Other newer patch versions: not formally qualified yet.
+- Python 3.12 or newer, with git, on macOS or Linux.
+
+### Known limitations
+
+- **Plugin route.** It does not use the preview, authorize and update records of Quick Start step 8, which need a clone. A pinned plugin cannot be re-pinned in place: remove the marketplace and install the new tag. Uninstalling the plugin does not remove the files activation wrote. A folder Claude Code has not seen before asks you to trust it first.
+- **`.env` protection is Read-only.** The `permissions.deny` rules block only Claude Code's Read tool; they are not a sandbox, and a shell command can still read a `.env` file.
+- **Claude Code only.** Cursor and Codex are not supported.
+- **Session location.** You must start Claude Code inside the activated project or worktree. A session started in another checkout does not load the Kit rule or hooks, and its native worktree isolation can root in the wrong clone.
+- **Verification coverage.** Real-project use was on macOS. Linux is covered only by the unit suite. Windows is not supported. The Claude Code Desktop app is not verified.
+- **No public test suite.** The test suite and certification evidence stay with the upstream development source. This repository contains the installable Kit only.
+- **No global uninstall command.** Per-project uninstall exists. Remove the user-global files by hand (see the Quick Start).
+- **Open follow-ups:** provider-neutral runtime and model routing; capture of Critic startup failures in real use.
+- **Model access.** Pinned specialist models must be available to your Claude Code account.
+- **The ledger guard still reads the command text.** With Claude Code's sandbox off, these can still write the ledger: a script or command substitution that computes the path when it runs; a variable set by anything other than a literal assignment in the same command; a relative path after a `cd` into an unguarded directory; and a parent named inside an inline shell command such as `bash -c '…'`. The reliable control is Claude Code's sandbox. The residual cases are listed in the [Claude Code adapter README](_studio/kit/adapters/claude-code/README.md).
+- **Forging a confirmed `PASS` needs the sandbox off.** With the sandbox off, an agent that can write both the ledger and a transcript under `~/.claude/projects` can still forge a `PASS`; with the sandbox on, sandboxed Bash can write neither.
+- **The confirmation depends on a Claude Code file.** It needs the `agent-<id>.meta.json` file that Claude Code writes beside each subagent transcript. Without it, no `PASS` is confirmed and the merge gate blocks.
+- **The merge gate reads the command text.** It does not see the contents of a script run by a shell, aliases, `hub`, a command name held in a variable, or merges in the GitHub web UI.
+- **A local sync on the base branch is blocked.** `git merge origin/main` with the base checked out needs a confirmed Critic `PASS` for that commit like any other merge, or `STUDIO_MERGE_GATE=off`.
+- **Local checks at handback guard against accidents, not a hostile agent.** The base revision and its files are read from the branch's own repository, which Bash in the worktree can change. The Critic and the merge gate still apply. A check that rewrites files, such as a formatter, leaves them in the worktree, so the next handback is denied as not clean.
+- **Deactivation needs this version's gate script.** `STUDIO_KIT=off` takes effect only with a project gate script from a Kit version that checks it, so update the project before you deactivate it.
+- **`kitVersion` in `_studio/project.json` is not updated.** Activation writes it once, at first activation, and never changes it, so after an update it can still name the version the project started on. The installed version is `kit.version` in the installed kit manifest.
+
+### Feedback
+
+Open an issue for bugs. Report security problems as described in [SECURITY.md](SECURITY.md).
+
 ## 1.4.0-rc.2: public beta
+
+Superseded by `1.4.0`. As published:
 
 This public beta follows `1.4.0-rc.1` on the `1.4.0` line. It lets you switch the Kit off in one project without removing it, can run your project's local checks before a coder or resolver hands work back, checks the Rules in `docs/LEARNINGS.md` against the code, and extends the Critic ledger guard to the ledger's parent directories. `1.3.0` stays the stable release.
 
